@@ -1159,25 +1159,153 @@ function baseEndStats(endPlan) {
 }
 
 // ---------------------------------------------------------------------------
-// OBJ parsing: actual footprint from projected triangles rasterized on a
-// grid, then merged into rectangular wings. Y = up. No bounding-box layouts.
+// Exact OBJ mesh slicing and arbitrary-angle geometric-side extraction.
+// Y = up. Closed, connected cross-sections are required; no raster or
+// bounding-box substitute is used and no boundary loop is silently dropped.
 // ---------------------------------------------------------------------------
-function parseOBJ(text, name) {
-  const verts = [];
-  const faces = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith("v ")) {
-      const p = line.trim().split(/\s+/).map(Number);
-      if (p.length >= 4 && p.slice(1, 4).every((n) => isFinite(n))) verts.push([p[1], p[2], p[3]]);
-    } else if (line.startsWith("f ")) {
-      const idx = line.trim().split(/\s+/).slice(1).map((t) => {
-        const n = parseInt(t.split("/")[0], 10);
-        return n < 0 ? verts.length + n : n - 1;
-      });
-      if (idx.length >= 3 && idx.every((i) => i >= 0 && i < verts.length)) faces.push(idx);
+const OBJ_SLICE_EPSILON = 1e-7;
+const OBJ_WELD_TOLERANCE = 1e-5;
+const OBJ_HEIGHT_TOLERANCE = 0.25;
+
+function objPointKey(point) {
+  return `${Math.round(point.x / OBJ_WELD_TOLERANCE)},${Math.round(point.z / OBJ_WELD_TOLERANCE)}`;
+}
+
+function objSliceTriangle(triangle, y) {
+  const eps = OBJ_SLICE_EPSILON;
+  if (triangle.every((point) => Math.abs(point.y - y) <= eps)) {
+    return [[triangle[0], triangle[1]], [triangle[1], triangle[2]], [triangle[2], triangle[0]]];
+  }
+  const intersections = [];
+  for (let index = 0; index < 3; index++) {
+    const a = triangle[index], b = triangle[(index + 1) % 3];
+    const da = a.y - y, db = b.y - y;
+    if (Math.abs(da) <= eps) intersections.push({ x: a.x, z: a.z });
+    if ((da < -eps && db > eps) || (da > eps && db < -eps)) {
+      const t = da / (da - db);
+      intersections.push({ x: a.x + t * (b.x - a.x), z: a.z + t * (b.z - a.z) });
+    }
+    if (Math.abs(db) <= eps) intersections.push({ x: b.x, z: b.z });
+  }
+  const unique = [], keys = new Set();
+  for (const point of intersections) {
+    const key = objPointKey(point);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    unique.push(point);
+  }
+  if (unique.length === 0 || unique.length === 1) return [];
+  if (unique.length === 2) return [[unique[0], unique[1]]];
+  throw new Error(`Ambiguous triangle slice with ${unique.length} intersection points.`);
+}
+
+function objSliceSegments(triangles, y) {
+  const edges = new Map();
+  const add = (a, b) => {
+    if (Math.hypot(a.x - b.x, a.z - b.z) <= OBJ_WELD_TOLERANCE) return;
+    const ka = objPointKey(a), kb = objPointKey(b);
+    if (ka === kb) return;
+    const key = [ka, kb].sort().join("|");
+    const existing = edges.get(key);
+    if (existing) {
+      existing.count++;
+      if (existing.count > 2) throw new Error("Non-manifold mesh edge encountered during slicing.");
+    } else edges.set(key, { count: 1, a: { x: a.x, z: a.z }, b: { x: b.x, z: b.z }, ka, kb });
+  };
+  for (const triangle of triangles) {
+    for (const [a, b] of objSliceTriangle(triangle, y)) add(a, b);
+  }
+  // Pairwise identical segments are internal triangulation diagonals or
+  // doubled faces. Boundary segments occur once and are retained.
+  return [...edges.values()].filter((edge) => edge.count === 1);
+}
+
+function objSimplifyLoop(points) {
+  const cleaned = [];
+  for (const point of points) {
+    const last = cleaned[cleaned.length - 1];
+    if (!last || Math.hypot(point.x - last.x, point.z - last.z) > OBJ_WELD_TOLERANCE) cleaned.push({ x: point.x, z: point.z });
+  }
+  if (cleaned.length > 1 && Math.hypot(cleaned[0].x - cleaned[cleaned.length - 1].x, cleaned[0].z - cleaned[cleaned.length - 1].z) <= OBJ_WELD_TOLERANCE) cleaned.pop();
+  let changed = true;
+  while (changed && cleaned.length > 3) {
+    changed = false;
+    for (let index = 0; index < cleaned.length; index++) {
+      const previous = cleaned[(index - 1 + cleaned.length) % cleaned.length];
+      const current = cleaned[index];
+      const next = cleaned[(index + 1) % cleaned.length];
+      const dx = next.x - previous.x, dz = next.z - previous.z;
+      const length = Math.hypot(dx, dz);
+      if (length <= 1e-12) continue;
+      const distance = Math.abs(dx * (current.z - previous.z) - dz * (current.x - previous.x)) / length;
+      const forward = (current.x - previous.x) * (next.x - current.x) + (current.z - previous.z) * (next.z - current.z);
+      if (distance <= 1e-6 && forward >= -1e-9) {
+        cleaned.splice(index, 1);
+        changed = true;
+        break;
+      }
     }
   }
-  if (!verts.length) throw new Error("no vertices");
+  return cleaned;
+}
+
+function objLoopsFromSegments(segments, level) {
+  if (!segments.length) throw new Error(`Level ${level + 1} has no mesh cross-section at its 3 m floor mid-height.`);
+  const adjacency = new Map();
+  segments.forEach((segment, index) => {
+    for (const key of [segment.ka, segment.kb]) {
+      if (!adjacency.has(key)) adjacency.set(key, []);
+      adjacency.get(key).push(index);
+    }
+  });
+  for (const [key, linked] of adjacency) {
+    if (linked.length !== 2) throw new Error(`Level ${level + 1} has an open or non-manifold boundary at vertex ${key}: degree ${linked.length}, expected 2.`);
+  }
+  const used = new Set(), loops = [];
+  for (let firstIndex = 0; firstIndex < segments.length; firstIndex++) {
+    if (used.has(firstIndex)) continue;
+    const first = segments[firstIndex];
+    const startKey = first.ka;
+    let currentKey = startKey, currentIndex = firstIndex;
+    const points = [];
+    for (let guard = 0; guard <= segments.length; guard++) {
+      const segment = segments[currentIndex];
+      if (used.has(currentIndex)) throw new Error(`Level ${level + 1} boundary traversal revisited an edge before closure.`);
+      used.add(currentIndex);
+      const fromA = segment.ka === currentKey;
+      points.push(fromA ? segment.a : segment.b);
+      currentKey = fromA ? segment.kb : segment.ka;
+      if (currentKey === startKey) break;
+      const next = adjacency.get(currentKey).find((index) => !used.has(index));
+      if (next === undefined) throw new Error(`Level ${level + 1} boundary does not close.`);
+      currentIndex = next;
+      if (guard === segments.length) throw new Error(`Level ${level + 1} boundary traversal did not close.`);
+    }
+    if (currentKey !== startKey) throw new Error(`Level ${level + 1} boundary does not close.`);
+    const simplified = objSimplifyLoop(points);
+    if (simplified.length < 3) throw new Error(`Level ${level + 1} produced a degenerate boundary loop.`);
+    loops.push(simplified);
+  }
+  return loops;
+}
+
+function parseOBJ(text, name) {
+  const verts = [], faces = [];
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("v ")) {
+      const parts = line.split(/\s+/).map(Number);
+      if (parts.length >= 4 && parts.slice(1, 4).every((value) => Number.isFinite(value))) verts.push([parts[1], parts[2], parts[3]]);
+    } else if (line.startsWith("f ")) {
+      const indices = line.split(/\s+/).slice(1).map((token) => {
+        const value = Number.parseInt(token.split("/")[0], 10);
+        return value < 0 ? verts.length + value : value - 1;
+      });
+      if (indices.length >= 3 && indices.every((index) => Number.isInteger(index) && index >= 0 && index < verts.length)) faces.push(indices);
+    }
+  }
+  if (!verts.length) throw new Error("No vertex (v) lines found.");
+  if (!faces.length) throw new Error("No valid face (f) lines found; a closed mesh is required.");
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
   for (const [x, y, z] of verts) {
@@ -1185,84 +1313,48 @@ function parseOBJ(text, name) {
     minY = Math.min(minY, y); maxY = Math.max(maxY, y);
     minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
   }
-  let scale = 1;
-  if (Math.max(maxX - minX, maxZ - minZ, maxY - minY) > 300) scale = 0.001; // mm heuristic
-  const xs = verts.map((v) => (v[0] - minX) * scale);
-  const zs = verts.map((v) => (v[2] - minZ) * scale);
-  const w = (maxX - minX) * scale, d = (maxZ - minZ) * scale, h = (maxY - minY) * scale;
-
-  const cell = Math.max(0.5, Math.max(w, d) / 300);
-  const nx = Math.max(1, Math.ceil(w / cell));
-  const nz = Math.max(1, Math.ceil(d / cell));
-  const occ = new Uint8Array(nx * nz);
-
-  for (const f of faces) {
-    for (let t = 1; t + 1 < f.length; t++) {
-      const tri = [f[0], f[t], f[t + 1]].map((i) => [xs[i], zs[i]]);
-      const [a, b, c] = tri;
-      const det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
-      if (Math.abs(det) < 1e-12) continue; // degenerate projection (side faces)
-      const i0 = Math.max(0, Math.floor(Math.min(a[0], b[0], c[0]) / cell));
-      const i1 = Math.min(nx - 1, Math.ceil(Math.max(a[0], b[0], c[0]) / cell));
-      const j0 = Math.max(0, Math.floor(Math.min(a[1], b[1], c[1]) / cell));
-      const j1 = Math.min(nz - 1, Math.ceil(Math.max(a[1], b[1], c[1]) / cell));
-      for (let j = j0; j <= j1; j++) {
-        for (let i = i0; i <= i1; i++) {
-          const px = (i + 0.5) * cell, pz = (j + 0.5) * cell;
-          const l1 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (pz - c[1])) / det;
-          const l2 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (pz - c[1])) / det;
-          const l3 = 1 - l1 - l2;
-          if (l1 >= -1e-9 && l2 >= -1e-9 && l3 >= -1e-9) occ[j * nx + i] = 1;
-        }
-      }
-    }
+  const scale = Math.max(maxX - minX, maxZ - minZ, maxY - minY) > 300 ? 0.001 : 1;
+  const points = verts.map(([x, y, z]) => ({ x: (x - minX) * scale, y: (y - minY) * scale, z: (z - minZ) * scale }));
+  const sourceHeight = (maxY - minY) * scale;
+  const levelCount = Math.round(sourceHeight / FLOOR_H);
+  if (levelCount < 1 || levelCount > EXACT_POLYGON_MAX_LEVELS) {
+    throw new Error(`Model height ${sourceHeight.toFixed(3)} m needs between 1 and ${EXACT_POLYGON_MAX_LEVELS} audited 3 m levels.`);
+  }
+  if (Math.abs(sourceHeight - levelCount * FLOOR_H) > OBJ_HEIGHT_TOLERANCE) {
+    throw new Error(`Model height ${sourceHeight.toFixed(3)} m does not match ${levelCount} × ${FLOOR_H} m levels within ${OBJ_HEIGHT_TOLERANCE} m. No floors were guessed or rescaled.`);
+  }
+  const triangles = [];
+  for (const face of faces) {
+    for (let index = 1; index + 1 < face.length; index++) triangles.push([points[face[0]], points[face[index]], points[face[index + 1]]]);
   }
 
-  // Merge occupied cells into rectangles: identical horizontal runs in
-  // consecutive rows are joined into one wing.
-  const raw = [];
-  const active = new Map();
-  for (let j = 0; j < nz; j++) {
-    const runs = [];
-    let i = 0;
-    while (i < nx) {
-      if (occ[j * nx + i]) {
-        let k = i;
-        while (k < nx && occ[j * nx + k]) k++;
-        runs.push([i, k]);
-        i = k;
-      } else i++;
+  const outlines = [], extractionLevels = [];
+  for (let level = 0; level < levelCount; level++) {
+    const sliceY = (level + 0.5) * FLOOR_H;
+    const segments = objSliceSegments(triangles, sliceY);
+    const loops = objLoopsFromSegments(segments, level);
+    if (loops.length !== 1) {
+      throw new Error(`Level ${level + 1} produced ${loops.length} disconnected boundary loops. This exact generator requires one connected footprint per level; no loops or sides were dropped.`);
     }
-    const keys = new Set(runs.map(([a, b]) => a + ":" + b));
-    for (const [k, r] of active) {
-      if (!keys.has(k)) { raw.push(r); active.delete(k); }
-    }
-    for (const [a, b] of runs) {
-      const k = a + ":" + b;
-      if (active.has(k)) active.get(k).z1 = j + 1;
-      else active.set(k, { x0: a, x1: b, z0: j, z1: j + 1 });
-    }
+    const outline = validateExactPolygon({ outline: loops[0].map((point) => [point.x, point.z]) }, level);
+    const sides = extractPolygonGeometricSides(outline);
+    outlines.push(outline);
+    extractionLevels.push({ level, sliceY, boundarySegments: segments.length, vertices: outline.points.length,
+      sides: sides.length, nonOrthogonalSides: sides.filter(geometricSideIsNonOrthogonal).length, area: outline.area });
   }
-  for (const r of active.values()) raw.push(r);
-
-  let bars = raw
-    .map((r) => ({ x: r.x0 * cell, z: r.z0 * cell, w: (r.x1 - r.x0) * cell, d: (r.z1 - r.z0) * cell }))
-    .filter((r) => r.w >= 2.5 && r.d >= 2.5);
-  const fallback = bars.length === 0; // no usable faces: bare bounding box
-  if (fallback) bars = [{ x: 0, z: 0, w, d }];
-  bars.sort((a, b) => b.w * b.d - a.w * a.d);
-  if (bars.length > 16) bars = bars.slice(0, 16);
-  const bx = Math.min(...bars.map((r) => r.x));
-  const bz = Math.min(...bars.map((r) => r.z));
-  bars.forEach((r) => { r.x = round1(r.x - bx); r.z = round1(r.z - bz); r.w = round1(r.w); r.d = round1(r.d); });
-  const W = round1(Math.max(...bars.map((r) => r.x + r.w)));
-  const D = round1(Math.max(...bars.map((r) => r.z + r.d)));
-  return { bars, h: round1(h), W, D, source: name, fallback };
+  const bounds = outlines.reduce((result, outline) => ({
+    minX: Math.min(result.minX, outline.bounds.minX), minZ: Math.min(result.minZ, outline.bounds.minZ),
+    maxX: Math.max(result.maxX, outline.bounds.maxX), maxZ: Math.max(result.maxZ, outline.bounds.maxZ),
+  }), { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity });
+  return { bars: [], h: levelCount * FLOOR_H, W: bounds.maxX - bounds.minX, D: bounds.maxZ - bounds.minZ,
+    source: name, fallback: false, outlines, outlineFloorHeight: FLOOR_H, exactOutlines: true,
+    extraction: { method: "closed-mesh horizontal slices at 3 m floor mid-heights", scale, sourceHeight, levels: extractionLevels } };
 }
 
 // ---------------------------------------------------------------------------
 // Wing-level generators, in bar-local coordinates:
-// u = along the long axis (facade), v = across the wing.
+// u = along the long axis (facade), or the extracted facade axis for exact
+// continuous-side candidates; v = across the wing.
 // Rect: { u, v, wu, dv, kind, fac, label?, overlay? }
 // ---------------------------------------------------------------------------
 function rowBar(uLen, vLen, rand, modular, program = null, settings = {}, bar = null, horizontal = true, fixed = null) {
@@ -1443,7 +1535,7 @@ function genCorridorJoined(bars, floorsN, rand, modular, needLift, fixedAccess, 
   const wings = [];
   let feasible = true;
   for (const [bi, bar] of bars.entries()) {
-    const horizontal = bar.w >= bar.d;
+    const horizontal = generationHorizontal(bar, settings);
     const uLen = horizontal ? bar.w : bar.d;
     const vLen = horizontal ? bar.d : bar.w;
     let depthA, depthB, corrW;
@@ -2168,7 +2260,7 @@ function genPortiek(bars, floorsN, rand, modular, fixedAccess, program = null, s
   const moduleGridSides = new Set();
   const accessWings = [];
   for (const [bi, bar] of bars.entries()) {
-    const horizontal = bar.w >= bar.d;
+    const horizontal = generationHorizontal(bar, settings);
     const uLen = horizontal ? bar.w : bar.d;
     const vLen = horizontal ? bar.d : bar.w;
     let depthA, depthB, corrW;
@@ -2315,7 +2407,7 @@ function genGalleryJoined(bars, floorsN, rand, modular, needLift, fixedAccess, e
   const fullBars = bars;
   // Pass 1: geometry and gallery side per wing.
   const wings = bars.map((bar, bi) => {
-    const horizontal = bar.w >= bar.d;
+    const horizontal = generationHorizontal(bar, settings);
     const uLen = horizontal ? bar.w : bar.d;
     const vLen = horizontal ? bar.d : bar.w;
     const fixedW = fixedAccess ? fixedAccess.wings.find((w) => w.bar === bi) : null;
@@ -2877,9 +2969,13 @@ function mapRects(bar, horizontal, localRects) {
       ? (r.fac === "u" ? "x" : "z")
       : (r.fac === "u" ? "z" : "x");
     const moduleMeta = r.moduleWidths?.length ? { moduleWidths: [...r.moduleWidths], moduleCount: r.moduleCount || r.moduleWidths.length } : {};
+    // Preserve the bar-local module coordinates as metadata only. Rectangular
+    // geometry and scoring are unchanged; joined exact-outline audits use these
+    // coordinates to rerun opposite-band and grid-cut checks after transformation.
+    const moduleAuditMeta = r.kind === "apt" && r.fac && Number.isFinite(r.u) ? { fac: r.fac, u: r.u, wu: r.wu, dv: r.dv } : {};
     return horizontal
-      ? { x: bar.x + r.u, z: bar.z + r.v, w: r.wu, d: r.dv, kind: r.kind, label: r.label, overlay: r.overlay, facade, side: r.side, end: r.end, ...moduleMeta }
-      : { x: bar.x + r.v, z: bar.z + r.u, w: r.dv, d: r.wu, kind: r.kind, label: r.label, overlay: r.overlay, facade, side: r.side, end: r.end, ...moduleMeta };
+      ? { x: bar.x + r.u, z: bar.z + r.v, w: r.wu, d: r.dv, kind: r.kind, label: r.label, overlay: r.overlay, facade, side: r.side, end: r.end, ...moduleMeta, ...moduleAuditMeta }
+      : { x: bar.x + r.v, z: bar.z + r.u, w: r.dv, d: r.wu, kind: r.kind, label: r.label, overlay: r.overlay, facade, side: r.side, end: r.end, ...moduleMeta, ...moduleAuditMeta };
   });
 }
 
@@ -3632,7 +3728,7 @@ function auditSharedAccess(result, bars, groundRequired = true, settings = {}) {
 // portals and circulation endpoints. Straight segments between feature points
 // stay inside each convex rectangle, so disconnected corners and missing
 // landing stairs cannot be hidden by a centre-point estimate.
-function coreEscapeTravel(rects) {
+function coreEscapeTravel(rects, oriented = false) {
   const nodes = [], nodeKeys = new Map();
   const node = (p) => {
     const key = `${p.x.toFixed(2)}:${p.z.toFixed(2)}`;
@@ -3648,12 +3744,37 @@ function coreEscapeTravel(rects) {
     if (w <= 1e-9) return;
     nodes[a].adj.push({ to: b, w }); nodes[b].adj.push({ to: a, w });
   };
-  const center = (r) => ({ x: r.x + r.w / 2, z: r.z + r.d / 2 });
+  const center = (r) => oriented ? orientedCenter(r) : { x: r.x + r.w / 2, z: r.z + r.d / 2 };
   const onBoundary = (p, r) => {
     const eps = 0.08;
+    if (oriented) {
+      const radians = normalizedAngleDegrees(r.angle) * Math.PI / 180;
+      const cos = Math.cos(radians), sin = Math.sin(radians);
+      const dx = p.x - r.x, dz = p.z - r.z;
+      const u = dx * cos + dz * sin, v = -dx * sin + dz * cos;
+      const inside = u >= -eps && u <= r.w + eps && v >= -eps && v <= r.d + eps;
+      return inside && (Math.abs(u) <= eps || Math.abs(u - r.w) <= eps || Math.abs(v) <= eps || Math.abs(v - r.d) <= eps);
+    }
     const inside = p.x >= r.x - eps && p.x <= r.x + r.w + eps && p.z >= r.z - eps && p.z <= r.z + r.d + eps;
     return inside && (Math.abs(p.x - r.x) <= eps || Math.abs(p.x - r.x - r.w) <= eps ||
       Math.abs(p.z - r.z) <= eps || Math.abs(p.z - r.z - r.d) <= eps);
+  };
+  const link = (a, b) => oriented ? orientedCirculationLink(a, b) : circulationLinkMid(a, b);
+  const shared = (a, b) => oriented ? orientedSharedEdge(a, b) : sharedEdgeMid(a, b);
+  const joinedEnd = (r, q, p) => oriented
+    ? !!link(r, q) && (onBoundary(p, q) || orientedPointInside(p, q) || orientedCirculationJoinCoversEnd(r, q, p))
+    : !!link(r, q) && (onBoundary(p, q) || circulationJoinCoversEnd(r, q, p));
+  const projectCenterline = (r, p) => {
+    if (!oriented) return r.w >= r.d
+      ? { x: Math.max(r.x, Math.min(r.x + r.w, p.x)), z: r.z + r.d / 2 }
+      : { x: r.x + r.w / 2, z: Math.max(r.z, Math.min(r.z + r.d, p.z)) };
+    const radians = normalizedAngleDegrees(r.angle) * Math.PI / 180;
+    const cos = Math.cos(radians), sin = Math.sin(radians);
+    const dx = p.x - r.x, dz = p.z - r.z;
+    const u = dx * cos + dz * sin, v = -dx * sin + dz * cos;
+    return r.w >= r.d
+      ? orientedPoint(r, Math.max(0, Math.min(r.w, u)), r.d / 2)
+      : orientedPoint(r, r.w / 2, Math.max(0, Math.min(r.d, v)));
   };
   const pathRects = rects.filter((r) => ACCESS_PATH_KINDS.includes(r.kind) && !r.overlay);
   const local = pathRects.map(() => new Set());
@@ -3661,7 +3782,7 @@ function coreEscapeTravel(rects) {
   pathRects.forEach((r, ri) => addLocal(ri, center(r)));
   for (let i = 0; i < pathRects.length; i++) {
     for (let j = i + 1; j < pathRects.length; j++) {
-      const mid = circulationLinkMid(pathRects[i], pathRects[j]);
+      const mid = link(pathRects[i], pathRects[j]);
       if (mid) { addLocal(i, mid); addLocal(j, mid); }
     }
   }
@@ -3675,21 +3796,19 @@ function coreEscapeTravel(rects) {
   };
   const addLanding = (si, ri, p) => {
     const r = pathRects[ri];
-    const projected = r.w >= r.d
-      ? { x: Math.max(r.x, Math.min(r.x + r.w, p.x)), z: r.z + r.d / 2 }
-      : { x: r.x + r.w / 2, z: Math.max(r.z, Math.min(r.z + r.d, p.z)) };
+    const projected = projectCenterline(r, p);
     const n = addLocal(ri, projected), key = `${si}:${n}`;
     if (!landingKeys.has(key)) { landingKeys.add(key); landingTargets.push({ stair: si, rect: ri, node: n }); }
   };
   stairs.forEach((s, si) => {
     pathRects.forEach((p, pi) => {
-      const mid = sharedEdgeMid(s, p);
+      const mid = shared(s, p);
       if (!mid) return;
       if (p.kind === "portal") {
         addTarget(si, pi, mid); portaled.add(si);
         pathRects.forEach((c, ci) => {
           if (!ACCESS_CIRC_KINDS.includes(c.kind)) return;
-          const landing = sharedEdgeMid(p, c);
+          const landing = shared(p, c);
           if (landing) addLanding(si, ci, landing);
         });
       }
@@ -3699,14 +3818,14 @@ function coreEscapeTravel(rects) {
 
   const lifts = rects.filter((r) => r.kind === "lift" && !r.overlay);
   const liftLinks = lifts.map((l) => pathRects.map((p, pi) => ({ p, pi }))
-    .filter(({ p }) => p.kind === "lobby" && sharedEdgeMid(l, p)).map(({ pi }) => pi));
+    .filter(({ p }) => p.kind === "lobby" && shared(l, p)).map(({ pi }) => pi));
   const liftPortaled = liftLinks.some((links) => links.length > 0);
   const apartments = rects.filter((r) => r.kind === "apt");
   const doorNodes = apartments.map((a) => {
     const doors = [];
     pathRects.forEach((c, ci) => {
       if (["portal", "lobby"].includes(c.kind)) return;
-      const mid = sharedEdgeMid(a, c);
+      const mid = shared(a, c);
       if (mid) doors.push(addLocal(ci, mid));
     });
     return doors;
@@ -3721,12 +3840,15 @@ function coreEscapeTravel(rects) {
     if (!ACCESS_CIRC_KINDS.includes(r.kind) || r.kind === "entrance") return;
     const horizontal = r.w >= r.d, long = horizontal ? r.w : r.d, short = horizontal ? r.d : r.w;
     if (long < 2 || long < short * 1.5) return;
-    const ends = horizontal
-      ? [{ x: r.x, z: r.z + r.d / 2 }, { x: r.x + r.w, z: r.z + r.d / 2 }]
-      : [{ x: r.x + r.w / 2, z: r.z }, { x: r.x + r.w / 2, z: r.z + r.d }];
+    const ends = oriented
+      ? (horizontal
+        ? [orientedPoint(r, 0, r.d / 2), orientedPoint(r, r.w, r.d / 2)]
+        : [orientedPoint(r, r.w / 2, 0), orientedPoint(r, r.w / 2, r.d)])
+      : (horizontal
+        ? [{ x: r.x, z: r.z + r.d / 2 }, { x: r.x + r.w, z: r.z + r.d / 2 }]
+        : [{ x: r.x + r.w / 2, z: r.z }, { x: r.x + r.w / 2, z: r.z + r.d }]);
     for (const p of ends) {
-      const joined = pathRects.some((q, qi) => qi !== ri && circulationLinkMid(r, q) &&
-        (onBoundary(p, q) || circulationJoinCoversEnd(r, q, p)));
+      const joined = pathRects.some((q, qi) => qi !== ri && joinedEnd(r, q, p));
       if (!joined) deadNodes.push({ rect: ri, node: addLocal(ri, p), x: p.x, z: p.z });
     }
   });
@@ -3779,16 +3901,16 @@ function coreEscapeTravel(rects) {
     while (queue.length) {
       const current = queue.pop();
       for (let j = 0; j < pathRects.length; j++) {
-        if (compOf[j] < 0 && circulationLinkMid(pathRects[current], pathRects[j])) { compOf[j] = nComp; queue.push(j); }
+        if (compOf[j] < 0 && link(pathRects[current], pathRects[j])) { compOf[j] = nComp; queue.push(j); }
       }
     }
     nComp++;
   }
   deadEnds.forEach((d) => {
-    const direct = apartments.filter((a) => sharedEdgeMid(a, pathRects[d.rect])).length;
+    const direct = apartments.filter((a) => shared(a, pathRects[d.rect])).length;
     if (direct > 0) { d.servedApartments = direct; return; }
     const members = pathRects.filter((r, i) => compOf[i] === compOf[d.rect] && ACCESS_CIRC_KINDS.includes(r.kind));
-    d.servedApartments = apartments.filter((a) => members.some((m) => sharedEdgeMid(a, m))).length;
+    d.servedApartments = apartments.filter((a) => members.some((m) => shared(a, m))).length;
   });
   const systems = [];
   for (let c = 0; c < nComp; c++) {
@@ -3806,7 +3928,7 @@ function coreEscapeTravel(rects) {
     systems.push({
       stairs: stairSet.size, portaledStairs: portaledSet.size, directStairs: directSet.size,
       lifts: liftSet.size, liftPortaled: liftPortaledSet.size,
-      apartments: apartments.filter((a) => members.some((m) => ACCESS_CIRC_KINDS.includes(m.kind) && sharedEdgeMid(a, m))).length,
+      apartments: apartments.filter((a) => members.some((m) => ACCESS_CIRC_KINDS.includes(m.kind) && shared(a, m))).length,
       deadEnds: systemDeadEnds.length,
       deadEndsWithStair: systemDeadEnds.filter((d) => d.nearest <= STAIR_W / 2 + 1e-9).length,
       maxDeadEndStair: systemDeadEnds.length ? Math.max(...systemDeadEnds.map((d) => d.nearest)) : 0,
@@ -3911,6 +4033,13 @@ const TYPE_LABEL = {
   core: "Central access core",
 };
 
+function generationHorizontal(bar, settings = {}) {
+  // Exact continuous-side candidates store their extracted facade along local
+  // u (edge 0). Keep that axis even when the contained rectangle is deeper
+  // than it is wide; ordinary rectangular wings retain long-axis generation.
+  return settings.forceHorizontal === undefined ? bar.w >= bar.d : settings.forceHorizontal === true;
+}
+
 function baseGenTypology(type, bars, floorsN, rand, modular, fixedAccess, endApts = true, endRand = rand, program = null, settings = {}) {
   const liftRequired = (maxFloors(bars, floorsN) - 1) * FLOOR_H > 10;
   const liftEnabled = settings.liftEnabled !== false;
@@ -3928,7 +4057,7 @@ function baseGenTypology(type, bars, floorsN, rand, modular, fixedAccess, endApt
   const coreAccess = [];
   const rowAccess = [];
   bars.forEach((bar, bi) => {
-    const horizontal = bar.w >= bar.d;
+    const horizontal = generationHorizontal(bar, settings);
     const uLen = horizontal ? bar.w : bar.d;
     const vLen = horizontal ? bar.d : bar.w;
     let res;
@@ -4089,6 +4218,57 @@ function orientedOverlapArea(a, b) {
   const intersection = convexIntersectionPolygon(orientedCorners(a), orientedCorners(b));
   return intersection.length >= 3 ? Math.abs(polygonSignedArea(intersection)) : 0;
 }
+function exactOrientedUnionArea(rects) {
+  const drawn = (rects || []).filter((rect) => !rect.overlay);
+  const count = drawn.length;
+  if (!count) return { area: 0, ok: true, components: 0, maxComponent: 0 };
+  const adjacency = drawn.map(() => []);
+  for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) {
+    if (orientedOverlapArea(drawn[i], drawn[j]) <= 1e-8) continue;
+    adjacency[i].push(j); adjacency[j].push(i);
+  }
+  const seen = new Set();
+  let total = 0, components = 0, maxComponent = 0, ok = true;
+  const intersectionArea = (polygons) => {
+    let intersection = polygons[0].map((point) => ({ ...point }));
+    for (let index = 1; index < polygons.length && intersection.length >= 3; index++) {
+      intersection = convexIntersectionPolygon(intersection, polygons[index]);
+    }
+    return intersection.length >= 3 ? Math.abs(polygonSignedArea(intersection)) : 0;
+  };
+  for (let root = 0; root < count; root++) {
+    if (seen.has(root)) continue;
+    const queue = [root], members = [];
+    seen.add(root);
+    while (queue.length) {
+      const current = queue.pop(); members.push(current);
+      for (const next of adjacency[current]) if (!seen.has(next)) { seen.add(next); queue.push(next); }
+    }
+    components++; maxComponent = Math.max(maxComponent, members.length);
+    const polygons = members.map((index) => orientedCorners(drawn[index]));
+    if (members.length > 12) {
+      // The joined-corridor exception only creates small junction components.
+      // Keep a numeric fallback for diagnostics, but fail the hard union audit
+      // rather than silently accepting an exponential or inaccurate accounting.
+      ok = false;
+      let fallback = polygons.reduce((sum, polygon) => sum + Math.abs(polygonSignedArea(polygon)), 0);
+      for (let i = 0; i < members.length; i++) for (let j = i + 1; j < members.length; j++) {
+        fallback -= orientedOverlapArea(drawn[members[i]], drawn[members[j]]);
+      }
+      total += fallback;
+      continue;
+    }
+    let componentArea = 0;
+    for (let mask = 1; mask < (1 << members.length); mask++) {
+      const selected = [];
+      for (let bit = 0; bit < members.length; bit++) if (mask & (1 << bit)) selected.push(polygons[bit]);
+      const value = intersectionArea(selected);
+      componentArea += (selected.length % 2 ? 1 : -1) * value;
+    }
+    total += componentArea;
+  }
+  return { area: total, ok, components, maxComponent };
+}
 function orientedPointInside(point, rect, tolerance = 1e-9) {
   const radians = normalizedAngleDegrees(rect.angle) * Math.PI / 180;
   const cos = Math.cos(radians), sin = Math.sin(radians);
@@ -4142,6 +4322,34 @@ function orientedCirculationLink(a, b) {
   if (overlap <= 0.01) return null;
   const center = intersection.reduce((sum, point) => ({ x: sum.x + point.x / intersection.length, z: sum.z + point.z / intersection.length }), { x: 0, z: 0 });
   return { ...center, length: Math.sqrt(overlap), overlap };
+}
+function orientedCirculationJoinCoversEnd(r, q, p) {
+  const eps = 0.05;
+  const radians = normalizedAngleDegrees(r.angle) * Math.PI / 180;
+  const cos = Math.cos(radians), sin = Math.sin(radians);
+  const local = (point) => {
+    const dx = point.x - r.x, dz = point.z - r.z;
+    return { u: dx * cos + dz * sin, v: -dx * sin + dz * cos };
+  };
+  const point = local(p), horizontal = r.w >= r.d;
+  const shared = orientedSharedEdge(r, q);
+  if (shared) {
+    const a = local(shared.start), b = local(shared.end);
+    if (horizontal && ((Math.abs(a.v) <= eps && Math.abs(b.v) <= eps) ||
+      (Math.abs(a.v - r.d) <= eps && Math.abs(b.v - r.d) <= eps))) {
+      return point.u >= Math.min(a.u, b.u) - eps && point.u <= Math.max(a.u, b.u) + eps;
+    }
+    if (!horizontal && ((Math.abs(a.u) <= eps && Math.abs(b.u) <= eps) ||
+      (Math.abs(a.u - r.w) <= eps && Math.abs(b.u - r.w) <= eps))) {
+      return point.v >= Math.min(a.v, b.v) - eps && point.v <= Math.max(a.v, b.v) + eps;
+    }
+  }
+  const intersection = convexIntersectionPolygon(orientedCorners(r), orientedCorners(q));
+  if (intersection.length < 3 || Math.abs(polygonSignedArea(intersection)) <= 0.01) return false;
+  const projected = intersection.map(local);
+  const values = projected.map((entry) => horizontal ? entry.u : entry.v);
+  const value = horizontal ? point.u : point.v;
+  return value >= Math.min(...values) - eps && value <= Math.max(...values) + eps;
 }
 function orientedSideFullyExterior(rect, bars, edgeIndex) {
   const corners = orientedCorners(rect);
@@ -5409,6 +5617,7 @@ function compareRankedLayouts(a, b) {
   const priorityB = designPriorityScores(b.layout.design, preferredMode);
   return Number(b.layout.feasible) - Number(a.layout.feasible) ||
     a.failedChecks - b.failedChecks ||
+    Number(!!b.layout.multiWing) - Number(!!a.layout.multiWing) ||
     priorityB.rank - priorityA.rank ||
     b.layout.evaluation.totalScore - a.layout.evaluation.totalScore ||
     a.layout.evaluation.leftoverRatio - b.layout.evaluation.leftoverRatio ||
@@ -5464,7 +5673,7 @@ function generateDesignCandidates({ bars, floorsN, typology, baseSeed, modular, 
   layoutSystem = null, gridSize = DEFAULT_GRID, allowedWidths = null, allowedDepths = null, preferredWidths = null, targetAptCount = null, prototypeSides = null, prototypeTopology = null, cornerStairMerge = true,
   outlines = null, outlineFloorHeight = FLOOR_H }) {
   const categories = normalizeProgram(program);
-  const exactPolygonModel = outlines === null || outlines === undefined ? null : prepareExactPolygonModel(outlines, outlineFloorHeight);
+  const exactPolygonModel = outlines === null || outlines === undefined ? null : prepareExactPolygonModel(outlines, outlineFloorHeight, prototypeSides === true);
   const cornerVariantsEnabled = !exactPolygonModel && cornerStairMerge && cornerOptimizationEligible({ bars, floorsN, typology, modular, endApts, program: categories, layoutSystem });
   const requestedCandidateCount = Math.max(1, Math.min(128, Math.round(Number(count) || 1)));
   const requestedGenerationCount = Math.max(1, Math.min(MAX_GENERATIONS, Math.round(Number(generations) || 1)));
@@ -5589,6 +5798,8 @@ function generateDesignCandidates({ bars, floorsN, typology, baseSeed, modular, 
     label: entry.layout.label,
     polygonMode: !!entry.layout.polygonMode,
     polygonStrategy: entry.layout.polygonStrategy || null,
+    polygonWingCounts: entry.layout.polygonWingCounts || null,
+    multiWing: !!entry.layout.multiWing,
     polygonEvaluationCount: entry.layout.polygonEvaluationCount ?? null,
     feasible: entry.layout.feasible,
     failedChecks: entry.failedChecks,
@@ -5648,6 +5859,13 @@ function generateDesignCandidates({ bars, floorsN, typology, baseSeed, modular, 
     polygonGenerationCap: exactPolygonModel ? EXACT_POLYGON_MAX_GENERATIONS : null,
     polygonLevelCount: exactPolygonModel ? exactPolygonModel.levels.length : null,
     polygonOutlineAreaTotal: exactPolygonModel ? exactPolygonModel.levels.reduce((sum, level) => sum + level.outline.area, 0) : null,
+    continuousSides: exactPolygonModel ? !!exactPolygonModel.continuousSides : !!prototypeSides,
+    geometricSideCount: exactPolygonModel?.geometricSideCount ?? null,
+    nonOrthogonalSideCount: exactPolygonModel?.nonOrthogonalSideCount ?? null,
+    continuousSideCandidateCount: exactPolygonModel?.continuousSideCandidateCount ?? null,
+    multiWingSetCount: exactPolygonModel?.multiWingSetCount ?? null,
+    commonMultiWingSetCount: exactPolygonModel?.commonMultiWingSetCount ?? null,
+    maxWingsPerLevel: exactPolygonModel ? EXACT_POLYGON_MAX_WINGS_PER_LEVEL : null,
     evaluatedSeedCount: evaluatedSeeds.size,
     eliteCountPerGeneration,
     generationHistory,
@@ -6431,7 +6649,10 @@ const EXACT_POLYGON_MAX_VERTICES = 64;
 const EXACT_POLYGON_GENERATION_VERTICES = 24;
 const EXACT_POLYGON_MAX_CANDIDATES = 12;
 const EXACT_POLYGON_MAX_GENERATIONS = 2;
+const EXACT_POLYGON_MAX_WINGS_PER_LEVEL = 4;
 const EXACT_POLYGON_TOLERANCE = 0.000001;
+const EXACT_POLYGON_FACADE_TOLERANCE = 0.0001; // Supplier corridor post-transform only: 0.1 mm covers observed sub-0.00005 m import rounding, not 1 mm gaps
+const EXACT_POLYGON_WING_OVERLAP_TOLERANCE = 0.000001; // m²; only floating-point contact noise is ignored
 
 function exactPolygonPoints(value) {
   const raw = Array.isArray(value) ? value : value?.points || value?.outline;
@@ -6550,7 +6771,7 @@ function exactRectangleInsidePolygon(rect, outline) {
   }
   return true;
 }
-function exactRectangleEdgeOnPolygon(rect, edgeIndex, outline) {
+function exactRectangleEdgeOnPolygon(rect, edgeIndex, outline, tolerance = EXACT_POLYGON_TOLERANCE) {
   const points = Array.isArray(outline) ? outline : outline.points;
   const corners = orientedCorners(rect);
   const a = corners[edgeIndex], b = corners[(edgeIndex + 1) % 4];
@@ -6565,14 +6786,14 @@ function exactRectangleEdgeOnPolygon(rect, edgeIndex, outline) {
     const c = points[index], d = points[(index + 1) % points.length];
     const crossC = Math.abs(dx * (c.z - a.z) - dz * (c.x - a.x)) / length;
     const crossD = Math.abs(dx * (d.z - a.z) - dz * (d.x - a.x)) / length;
-    if (crossC > EXACT_POLYGON_TOLERANCE || crossD > EXACT_POLYGON_TOLERANCE) continue;
+    if (crossC > tolerance || crossD > tolerance) continue;
     const t0 = ((c.x - a.x) * dx + (c.z - a.z) * dz) / length2;
     const t1 = ((d.x - a.x) * dx + (d.z - a.z) * dz) / length2;
     const low = Math.max(0, Math.min(t0, t1)), high = Math.min(1, Math.max(t0, t1));
     if (high - low > 1e-12) intervals.push([low, high]);
   }
   intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const parameterTolerance = EXACT_POLYGON_TOLERANCE / length;
+  const parameterTolerance = tolerance / length;
   let covered = 0;
   for (const [low, high] of intervals) {
     if (low > covered + parameterTolerance) return false;
@@ -6581,14 +6802,14 @@ function exactRectangleEdgeOnPolygon(rect, edgeIndex, outline) {
   }
   return false;
 }
-function exactApartmentPolygonDaylight(rect, outline) {
-  return [0, 1, 2, 3].some((edge) => exactRectangleEdgeOnPolygon(rect, edge, outline));
+function exactApartmentPolygonDaylight(rect, outline, tolerance = EXACT_POLYGON_TOLERANCE) {
+  return [0, 1, 2, 3].some((edge) => exactRectangleEdgeOnPolygon(rect, edge, outline, tolerance));
 }
-function exactApartmentLongestPolygonDaylight(rect, outline) {
+function exactApartmentLongestPolygonDaylight(rect, outline, tolerance = EXACT_POLYGON_TOLERANCE) {
   const longest = Math.max(rect.w, rect.d);
   return [0, 1, 2, 3].some((edge) => {
     const corners = orientedCorners(rect), a = corners[edge], b = corners[(edge + 1) % 4];
-    return Math.abs(Math.hypot(a.x - b.x, a.z - b.z) - longest) <= 1e-5 && exactRectangleEdgeOnPolygon(rect, edge, outline);
+    return Math.abs(Math.hypot(a.x - b.x, a.z - b.z) - longest) <= 1e-5 && exactRectangleEdgeOnPolygon(rect, edge, outline, tolerance);
   });
 }
 function exactPolygonGeometryKey(rect) {
@@ -6610,7 +6831,115 @@ function exactPolygonEdgeAngles(points) {
   }
   return [...new Set(angles.map((angle) => Number(angle.toFixed(6))))].sort((a, b) => a - b);
 }
-function exactPolygonCandidatesForLevel(outline) {
+function geometricSideIsNonOrthogonal(side) {
+  const angle = ((Number(side.angle) % 90) + 90) % 90;
+  return Math.min(angle, 90 - angle) > 1e-5;
+}
+
+function continuousSideCompatible(a, b) {
+  const eps = 1e-6;
+  if (Math.hypot(a.b.x - b.a.x, a.b.z - b.a.z) > eps) return false;
+  const adx = a.b.x - a.a.x, adz = a.b.z - a.a.z;
+  const bdx = b.b.x - b.a.x, bdz = b.b.z - b.a.z;
+  const al = Math.hypot(adx, adz), bl = Math.hypot(bdx, bdz);
+  if (al <= eps || bl <= eps) return false;
+  return Math.abs(adx * bdz - adz * bdx) / (al * bl) <= 1e-7 && adx * bdx + adz * bdz > 0;
+}
+
+// Every source-ring edge is retained. Direction is normalized so the polygon
+// interior is on the left; collinear consecutive edges merge into one side.
+function extractPolygonGeometricSides(outline) {
+  const points = Array.isArray(outline) ? outline : outline.points;
+  const orientation = polygonSignedArea(points) >= 0 ? 1 : -1;
+  const ordered = points.map((point, index) => ({ point, index }));
+  if (orientation < 0) ordered.reverse();
+  const edges = [];
+  for (let index = 0; index < ordered.length; index++) {
+    const current = ordered[index], next = ordered[(index + 1) % ordered.length];
+    const a = current.point, b = next.point;
+    // Reverse the complete traversal for clockwise rings, not each edge in
+    // isolation, so consecutive collinear runs remain connected. Retain the
+    // original source-edge index for facade audits.
+    const edgeIndex = orientation >= 0 ? current.index : next.index;
+    const dx = b.x - a.x, dz = b.z - a.z, length = Math.hypot(dx, dz);
+    if (length <= 1e-9) continue;
+    edges.push({ a: { ...a }, b: { ...b }, length, edgeIndices: [edgeIndex], segments: [{ edgeIndex, a: { ...a }, b: { ...b } }] });
+  }
+  const merged = [];
+  for (const edge of edges) {
+    const last = merged[merged.length - 1];
+    if (last && continuousSideCompatible(last, edge)) {
+      last.b = edge.b;
+      last.length += edge.length;
+      last.edgeIndices.push(...edge.edgeIndices);
+      last.segments.push(...edge.segments);
+    } else merged.push({ ...edge, edgeIndices: [...edge.edgeIndices], segments: [...edge.segments] });
+  }
+  if (merged.length > 2 && continuousSideCompatible(merged[merged.length - 1], merged[0])) {
+    const last = merged.pop(), first = merged[0];
+    first.a = last.a;
+    first.length += last.length;
+    first.edgeIndices = [...last.edgeIndices, ...first.edgeIndices];
+    first.segments = [...last.segments, ...first.segments];
+  }
+  return merged.map((side, index) => {
+    const dx = side.b.x - side.a.x, dz = side.b.z - side.a.z;
+    const length = Math.hypot(dx, dz);
+    const angle = normalizedAngleDegrees(Math.atan2(dz, dx) * 180 / Math.PI);
+    return { ...side, id: `side-${index + 1}`, dx, dz, length, angle, start: 0, end: length,
+      inward: 1, normal: { x: -dz / length, z: dx / length }, axis: null, fixed: null, source: "exact-outline" };
+  });
+}
+
+function exactContinuousSideCandidates(outline, sides) {
+  const candidates = [];
+  const bounds = outline.bounds || exactPolygonBounds(outline.points);
+  const maximumDepth = Math.max(3, Math.hypot(bounds.W, bounds.D));
+  for (const side of sides) {
+    if (side.length < 3 - 1e-7) continue;
+    const ux = side.dx / side.length, uz = side.dz / side.length;
+    const attempts = [{ length: side.length, offset: 0 }];
+    if (side.length > 6 + 1e-7) attempts.push({ length: side.length / 2, offset: side.length / 4 });
+    if (side.length > 3 + 1e-7) {
+      attempts.push({ length: 3, offset: (side.length - 3) / 2 }, { length: 3, offset: 0 }, { length: 3, offset: side.length - 3 });
+    }
+    let accepted = false;
+    for (const attempt of attempts) {
+      const make = (depth) => ({
+        x: side.a.x + ux * attempt.offset,
+        z: side.a.z + uz * attempt.offset,
+        w: attempt.length,
+        d: depth,
+        angle: side.angle,
+        forceOriented: true,
+      });
+      const minimum = make(3);
+      if (!exactRectangleInsidePolygon(minimum, outline) || !exactRectangleEdgeOnPolygon(minimum, 0, outline)) continue;
+      let low = 3, high = maximumDepth;
+      if (!exactRectangleInsidePolygon(make(high), outline)) {
+        for (let iteration = 0; iteration < 18; iteration++) {
+          const middle = (low + high) / 2;
+          if (exactRectangleInsidePolygon(make(middle), outline)) low = middle;
+          else high = middle;
+        }
+      } else low = high;
+      const depths = exactUniqueNumbers([3, 5, 6, 7.2, low].filter((depth) => depth >= 3 - 1e-7 && depth <= low + 1e-6));
+      for (const depth of depths) {
+        const rect = make(depth);
+        if (!exactRectangleInsidePolygon(rect, outline) || !exactRectangleEdgeOnPolygon(rect, 0, outline)) continue;
+        const exteriorEdges = [0, 1, 2, 3].filter((edge) => exactRectangleEdgeOnPolygon(rect, edge, outline)).length;
+        candidates.push({ ...rect, area: rect.w * rect.d, exteriorEdges, geometryKey: exactPolygonGeometryKey(rect),
+          continuousSide: true, geometricSideId: side.id, sideLength: side.length, sideOffset: attempt.offset });
+      }
+      accepted = true;
+      break;
+    }
+    side.hasContinuousCandidate = accepted;
+  }
+  return candidates;
+}
+
+function exactPolygonCandidatesForLevel(outline, continuousSides = false, geometricSides = null) {
   const points = outline.points;
   if (points.length > EXACT_POLYGON_GENERATION_VERTICES) {
     throw new Error(`Level ${outline.level + 1} has ${points.length} vertices. Exact generation supports at most ${EXACT_POLYGON_GENERATION_VERTICES} vertices per ring; simplify the ring or keep it as an explicitly rejected import rather than approximating it.`);
@@ -6647,10 +6976,15 @@ function exactPolygonCandidatesForLevel(outline) {
     }
     candidates.push(...selected);
   }
+  if (continuousSides) {
+    const sides = geometricSides || extractPolygonGeometricSides(outline);
+    candidates.push(...exactContinuousSideCandidates(outline, sides));
+  }
   const unique = new Map();
   candidates.forEach((candidate) => {
     const key = `${candidate.geometryKey}|${normalizedAngleDegrees(candidate.angle).toFixed(3)}`;
     if (!unique.has(key)) unique.set(key, candidate);
+    else if (candidate.continuousSide) unique.set(key, { ...unique.get(key), ...candidate });
   });
   return [...unique.values()].sort((a, b) => b.area - a.area || a.angle - b.angle || a.x - b.x || a.z - b.z);
 }
@@ -6664,14 +6998,15 @@ function exactDiversePolygonCandidates(candidates, count) {
   }
   return result;
 }
-function prepareExactPolygonModel(outlines, floorHeight = FLOOR_H) {
+function prepareExactPolygonModel(outlines, floorHeight = FLOOR_H, continuousSides = false) {
   const levels = outlines.map((outline, index) => validateExactPolygon(outline, index));
   if (!levels.length || levels.length > EXACT_POLYGON_MAX_LEVELS) throw new Error(`Exact generation needs between 1 and ${EXACT_POLYGON_MAX_LEVELS} levels.`);
   if (Math.abs(Number(floorHeight) - FLOOR_H) > 1e-9) throw new Error(`Exact generation requires ${FLOOR_H} m floorHeight; no vertical rescaling was applied.`);
   const withCandidates = levels.map((outline) => {
-    const candidates = exactPolygonCandidatesForLevel(outline);
+    const sides = extractPolygonGeometricSides(outline);
+    const candidates = exactPolygonCandidatesForLevel(outline, continuousSides, sides);
     if (!candidates.length) throw new Error(`Level ${outline.level + 1} has no fully contained 3 m × 3 m generation rectangle. Exact generation stops instead of substituting a bounding box.`);
-    return { outline, candidates };
+    return { outline, candidates, sides };
   });
   const common = new Map();
   withCandidates.forEach((level) => level.candidates.forEach((candidate) => {
@@ -6683,20 +7018,237 @@ function prepareExactPolygonModel(outlines, floorHeight = FLOOR_H) {
     minX: Math.min(result.minX, outline.bounds.minX), minZ: Math.min(result.minZ, outline.bounds.minZ),
     maxX: Math.max(result.maxX, outline.bounds.maxX), maxZ: Math.max(result.maxZ, outline.bounds.maxZ),
   }), { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity });
-  return { levels: withCandidates, commonCandidates: [...common.values()].sort((a, b) => b.area - a.area), floorHeight: Number(floorHeight),
+  const allSides = withCandidates.flatMap((level) => level.sides);
+  withCandidates.forEach((level) => {
+    level.wingSetPortfolio = exactPolygonWingSetPortfolio(level.candidates, [level.outline]);
+  });
+  const commonCandidates = [...common.values()].sort((a, b) => b.area - a.area);
+  const commonWingSetPortfolio = exactPolygonWingSetPortfolio(commonCandidates, levels);
+  return { levels: withCandidates, commonCandidates, commonWingSetPortfolio, floorHeight: Number(floorHeight),
+    continuousSides: !!continuousSides,
+    geometricSideCount: allSides.length,
+    nonOrthogonalSideCount: allSides.filter(geometricSideIsNonOrthogonal).length,
+    sidesWithContinuousCandidates: allSides.filter((side) => side.hasContinuousCandidate === true).length,
+    continuousSideCandidateCount: withCandidates.reduce((sum, level) => sum + level.candidates.filter((candidate) => candidate.continuousSide).length, 0),
+    multiWingSetCount: withCandidates.reduce((sum, level) => sum + level.wingSetPortfolio.all.length, 0),
+    commonMultiWingSetCount: commonWingSetPortfolio.all.length,
     bounds: { ...bounds, W: bounds.maxX - bounds.minX, D: bounds.maxZ - bounds.minZ } };
 }
+function continuousStrategyPool(level) {
+  const all = level.candidates.filter((candidate) => candidate.continuousSide);
+  // The reserved strategy must offer the local generator a usable facade,
+  // not merely the largest area. Prefer at least the existing 4.8 m free-form
+  // rowhouse frontage and a frontage no shorter than its depth. If a ring has
+  // no such rectangle, retain the wider pools rather than dropping its sides.
+  const frontage = all.filter((candidate) => candidate.w >= 4.8 - 1e-7);
+  const balanced = frontage.filter((candidate) => candidate.w + 1e-7 >= candidate.d);
+  return balanced.length ? balanced : frontage.length ? frontage : all;
+}
+
+function exactPolygonWingOverlapFailures(candidates, tolerance = EXACT_POLYGON_WING_OVERLAP_TOLERANCE) {
+  const failures = [];
+  for (let i = 0; i < candidates.length; i++) for (let j = i + 1; j < candidates.length; j++) {
+    const overlap = orientedOverlapArea(candidates[i], candidates[j]);
+    if (overlap > tolerance) failures.push({ wings: [i + 1, j + 1], area: overlap });
+  }
+  return failures;
+}
+function exactPolygonWingSetKey(candidates) {
+  return candidates.map((candidate) => candidate.geometryKey || exactPolygonGeometryKey(candidate)).sort().join("|");
+}
+function exactPolygonWingSetValid(candidates, outlines) {
+  if (!Array.isArray(candidates) || candidates.length < 2 || candidates.length > EXACT_POLYGON_MAX_WINGS_PER_LEVEL) return false;
+  if (new Set(candidates.map((candidate) => candidate.geometryKey || exactPolygonGeometryKey(candidate))).size !== candidates.length) return false;
+  if (!candidates.every((candidate) => outlines.every((outline) => exactRectangleInsidePolygon(candidate, outline)))) return false;
+  return exactPolygonWingOverlapFailures(candidates).length === 0;
+}
+function exactPolygonWingSet(candidates) {
+  const angles = exactUniqueNumbers(candidates.map((candidate) => ((normalizedAngleDegrees(candidate.angle) % 180) + 180) % 180));
+  const nonOrthogonalAngleCount = angles.filter((angle) => {
+    const withinQuarter = ((angle % 90) + 90) % 90;
+    return Math.min(withinQuarter, 90 - withinQuarter) > 1e-5;
+  }).length;
+  return { key: exactPolygonWingSetKey(candidates), candidates: [...candidates],
+    area: candidates.reduce((sum, candidate) => sum + candidate.w * candidate.d, 0), wingCount: candidates.length,
+    angleCount: angles.length, nonOrthogonalAngleCount };
+}
+
+// Build several deterministic packings instead of accepting only the largest
+// rectangle. Seeding the greedy fill with different sides and angles finds
+// pairs that a single largest-first pass would otherwise block.
+function exactPolygonWingSetPortfolio(candidates, outlines) {
+  const byArea = (a, b) => b.area - a.area || b.exteriorEdges - a.exteriorEdges || a.angle - b.angle || a.x - b.x || a.z - b.z || a.w - b.w || a.d - b.d;
+  const byAngle = (a, b) => a.angle - b.angle || byArea(a, b);
+  const byFrontage = (a, b) => Number(b.continuousSide) - Number(a.continuousSide) || (b.w - b.d) - (a.w - a.d) || byArea(a, b);
+  const pool = [], poolKeys = new Set();
+  for (const candidate of [...candidates].sort(byArea)) {
+    if (!(candidate.exteriorEdges > 0)) continue;
+    const key = candidate.geometryKey || exactPolygonGeometryKey(candidate);
+    if (poolKeys.has(key)) continue;
+    poolKeys.add(key);
+    pool.push(candidate);
+  }
+  const empty = { all: [], byArea: [], byAngles: [], bySourceFacades: [], pairs: [] };
+  if (pool.length < 2) return empty;
+  const seeds = [], seedKeys = new Set();
+  const addSeed = (candidate) => {
+    const key = candidate.geometryKey || exactPolygonGeometryKey(candidate);
+    if (seedKeys.has(key) || seeds.length >= 40) return;
+    seedKeys.add(key);
+    seeds.push(candidate);
+  };
+  [...pool].sort(byArea).slice(0, 16).forEach(addSeed);
+  const angleCounts = new Map();
+  for (const candidate of [...pool].sort(byArea)) {
+    const angleKey = (((normalizedAngleDegrees(candidate.angle) % 180) + 180) % 180).toFixed(3);
+    const count = angleCounts.get(angleKey) || 0;
+    if (count < 2) addSeed(candidate);
+    angleCounts.set(angleKey, count + 1);
+  }
+  const sideKeys = new Set();
+  for (const candidate of [...pool].sort(byArea)) {
+    if (!candidate.continuousSide) continue;
+    const key = candidate.geometricSideId || candidate.geometryKey;
+    if (sideKeys.has(key)) continue;
+    sideKeys.add(key);
+    addSeed(candidate);
+  }
+  const orderings = [byArea, byAngle, byFrontage];
+  const orderedPools = orderings.map((ordering) => [...pool].sort(ordering));
+  const greedy = (first, ordered) => {
+    const chosen = first ? [first] : [];
+    for (const candidate of ordered) {
+      if (chosen.length >= EXACT_POLYGON_MAX_WINGS_PER_LEVEL) break;
+      const key = candidate.geometryKey || exactPolygonGeometryKey(candidate);
+      if (chosen.some((other) => (other.geometryKey || exactPolygonGeometryKey(other)) === key)) continue;
+      if (chosen.some((other) => orientedOverlapArea(other, candidate) > EXACT_POLYGON_WING_OVERLAP_TOLERANCE)) continue;
+      chosen.push(candidate);
+    }
+    return exactPolygonWingSet(chosen);
+  };
+  const sets = new Map();
+  const addSet = (set) => {
+    if (set.wingCount < 2 || sets.has(set.key) || !exactPolygonWingSetValid(set.candidates, outlines)) return;
+    // Rowhouses generate on local edge 0 for horizontal wings and edge 3 for
+    // vertical wings. Continuous-side candidates always retain edge 0. A set
+    // whose candidates cover those exact source edges cannot place a rowhouse
+    // facade on an interior or non-source edge after the rigid transform.
+    set.sourceFacadeCount = set.candidates.filter((candidate) => {
+      const horizontal = candidate.continuousSide ? true : candidate.w >= candidate.d;
+      const facadeEdge = horizontal ? 0 : 3;
+      return outlines.every((outline) => exactRectangleEdgeOnPolygon(candidate, facadeEdge, outline));
+    }).length;
+    set.sourceFacadeCompatible = set.sourceFacadeCount === set.wingCount;
+    sets.set(set.key, set);
+  };
+  orderedPools.forEach((ordered) => addSet(greedy(null, ordered)));
+  seeds.forEach((seed) => {
+    addSet(greedy(seed, orderedPools[0]));
+    addSet(greedy(seed, orderedPools[1]));
+  });
+  const areaRanked = [...sets.values()].sort((a, b) => b.area - a.area || b.wingCount - a.wingCount || b.angleCount - a.angleCount || a.key.localeCompare(b.key));
+  const angleRanked = [...sets.values()].sort((a, b) => b.nonOrthogonalAngleCount - a.nonOrthogonalAngleCount || b.angleCount - a.angleCount || b.area - a.area || a.key.localeCompare(b.key));
+  return { all: areaRanked, byArea: areaRanked, byAngles: angleRanked,
+    bySourceFacades: areaRanked.filter((set) => set.sourceFacadeCompatible), pairs: areaRanked.filter((set) => set.wingCount === 2) };
+}
+
+function exactPolygonMultiStrategies(model, count) {
+  const strategies = [], signatures = new Set();
+  const add = (id, common, sets) => {
+    if (!sets.every(Boolean)) return;
+    const signature = sets.map((set) => set.key).join("||");
+    if (signatures.has(signature)) return;
+    signatures.add(signature);
+    // Multi-wing strategies deliberately do not masquerade as the reserved
+    // single-wing continuous strategy; callers can still select that fallback.
+    strategies.push({ id, common, continuous: false, multiWing: true, choices: sets.map((set) => set.candidates) });
+  };
+  add("multi-wing-area-1", false, model.levels.map((level) => level.wingSetPortfolio.byArea[0]));
+  add("multi-wing-source-facades-1", false, model.levels.map((level) => level.wingSetPortfolio.bySourceFacades[0]));
+  add("common-multi-wing-source-facades-1", true, model.levels.map(() => model.commonWingSetPortfolio.bySourceFacades[0]));
+  add("common-multi-wing-area-1", true, model.levels.map(() => model.commonWingSetPortfolio.byArea[0]));
+  add("multi-wing-area-2", false, model.levels.map((level) => level.wingSetPortfolio.byArea[1]));
+  add("multi-wing-pair-1", false, model.levels.map((level) => level.wingSetPortfolio.pairs[0]));
+  add("multi-wing-angles-1", false, model.levels.map((level) => level.wingSetPortfolio.byAngles[0]));
+  add("common-multi-wing-pair-1", true, model.levels.map(() => model.commonWingSetPortfolio.pairs[0]));
+  return strategies.slice(0, count);
+}
+
 function exactPolygonStrategies(model, count, includeCommon) {
-  const independentCount = includeCommon ? Math.max(1, count - 1) : count;
+  const reserveContinuous = model.continuousSides && count > 1 ? 1 : 0;
+  const reserveCommon = includeCommon && count > 2 ? 1 : 0;
+  const multiCount = count >= 4 ? Math.min(3, Math.max(0, count - 1 - reserveCommon - reserveContinuous)) : 0;
+  const independentCount = Math.max(1, count - reserveCommon - reserveContinuous - multiCount);
   const lists = model.levels.map((level) => exactDiversePolygonCandidates(level.candidates, independentCount));
   const strategies = [];
   for (let index = 0; index < independentCount; index++) {
     const choices = lists.map((list) => list[index]);
-    if (choices.every(Boolean)) strategies.push({ id: `independent-${index + 1}`, common: false, choices });
+    if (choices.every(Boolean)) strategies.push({ id: `independent-${index + 1}`, common: false, continuous: false, choices });
   }
-  if (includeCommon && model.commonCandidates.length) {
+  if (reserveContinuous) {
+    const continuousLists = model.levels.map((level) => exactDiversePolygonCandidates(continuousStrategyPool(level), 1));
+    const choices = continuousLists.map((list) => list[0]);
+    if (choices.every(Boolean)) strategies.push({ id: "continuous-geometric-sides-1", common: false, continuous: true, choices });
+  }
+  if (multiCount) strategies.push(...exactPolygonMultiStrategies(model, multiCount));
+  if (reserveCommon && model.commonCandidates.length) {
     const common = exactDiversePolygonCandidates(model.commonCandidates, 1)[0];
-    strategies.push({ id: "common-shaft-footprint", common: true, choices: model.levels.map(() => common) });
+    strategies.push({ id: "common-shaft-footprint", common: true, continuous: false, choices: model.levels.map(() => common) });
+  }
+  return strategies.slice(0, count);
+}
+
+function exactCorridorSupplierDepthFit(candidate, settings) {
+  // Supplier corridor generation uses the short local axis for two apartment
+  // bands and the remaining clear corridor. Filter packings by the actual
+  // selected module depths instead of letting largest-area rectangles crowd
+  // out every constructible 3 m × 5 m corridor wing.
+  const crossDepth = candidate.continuousSide ? candidate.d : Math.min(candidate.w, candidate.d);
+  return depthOptionsFor(settings, true).some((depth) => {
+    const corridorWidth = crossDepth - 2 * depth;
+    return corridorWidth >= MIN_CORR - 1e-7 && corridorWidth <= 4 + 1e-7 &&
+      depth >= depthNormFor(settings, true, 5) - 1e-7;
+  });
+}
+
+function exactPolygonCorridorSupplierStrategies(model, count, settings) {
+  const generic = exactPolygonStrategies(model, count, true);
+  // Retain the established independent, continuous and common-shaft fallback
+  // strategies. Replace only the generic multi-wing slots when a constructible
+  // shared lower-level corridor packing is available.
+  const strategies = generic.filter((strategy) => !strategy.multiWing).slice(0, count);
+  if (model.levels.length > 1 && strategies.length < count) {
+    const lowerLevels = model.levels.slice(0, -1);
+    const lowerOutlines = lowerLevels.map((level) => level.outline);
+    const common = new Map();
+    lowerLevels.forEach((level) => level.candidates.forEach((candidate) => {
+      if (!exactCorridorSupplierDepthFit(candidate, settings)) return;
+      if (!lowerOutlines.every((outline) => exactRectangleInsidePolygon(candidate, outline))) return;
+      const key = exactPolygonGeometryKey(candidate);
+      if (!common.has(key) || candidate.area > common.get(key).area) common.set(key, candidate);
+    }));
+    const portfolio = exactPolygonWingSetPortfolio([...common.values()], lowerOutlines);
+    const topCandidate = exactDiversePolygonCandidates(model.levels[model.levels.length - 1].candidates, 1)[0];
+    let added = 0;
+    for (const set of portfolio.all) {
+      if (strategies.length >= count || !topCandidate) break;
+      added++;
+      strategies.push({
+        id: `corridor-lower-common-${added}`, common: true, continuous: false, multiWing: true,
+        // The different top ring deliberately retains its existing single-wing
+        // fallback. Shared lower footprints and one common seed keep their
+        // stair positions aligned; the separate top audit remains authoritative.
+        choices: model.levels.map((level, index) => index < lowerLevels.length ? set.candidates : topCandidate),
+        daylightResidualLevels: lowerLevels.map((level, index) => index),
+        seedOffset: 15 + (added - 1) * 7,
+        corridorSupplierLowerCommon: true,
+        corridorSupplierJoined: set.candidates.length === 2,
+      });
+    }
+  }
+  for (const fallback of generic) {
+    if (strategies.length >= count) break;
+    if (!strategies.includes(fallback)) strategies.push(fallback);
   }
   return strategies.slice(0, count);
 }
@@ -6705,22 +7257,418 @@ function generateExactPolygonLevel(model, levelIndex, candidate, typology, seed,
   const levelCount = model.levels.length;
   const wing = { x: candidate.x, z: candidate.z, w: candidate.w, d: candidate.d, angle: normalizedAngleDegrees(candidate.angle), forceOriented: true };
   // Portiek eligibility is audited once against the complete imported building
-  // below. Generating each level as a one-level local plan avoids multiplying
-  // that level's dwellings and GO by the total level count a second time.
+  // below, so its local plan is one level to avoid multiplying dwellings and GO.
+  // Other typologies retain their local access template; shared lower-level
+  // corridor strategies use common footprints and seeds to align vertical shafts.
   const localLevelCount = typology === "portiek" ? 1 : levelCount;
   const localBar = { x: 0, z: 0, w: candidate.w, d: candidate.d, floors: localLevelCount };
   const ground = levelIndex === 0;
   const localSettings = { ...settings, layoutSystem: settings.layoutSystem || (settings.modular ? "legacy" : "free"),
-    prototypeSides: false, prototypeFallback: false, cornerStairMerge: false, groundRequired: ground };
+    prototypeSides: false, prototypeFallback: false, cornerStairMerge: false, groundRequired: ground,
+    forceHorizontal: candidate.continuousSide ? true : undefined };
   const local = baseGenTypology(typology, [localBar], localLevelCount, mulberry32(seed >>> 0), !!settings.modular, null, true,
     mulberry32((seed ^ 0x85ebca6b) >>> 0), program, localSettings);
   const source = ground ? (local.groundRects || local.rects) : local.rects;
-  const rects = source.map((rect) => transformOrientedRect(rect, wing, 0));
+  const rects = source.map((rect) => {
+    const transformed = transformOrientedRect(rect, wing, 0);
+    // A local rectangular wing can call a side exterior when that side is
+    // interior to the imported concave ring. For the shared lower-level
+    // corridor strategies, conserve that impossible apartment as explicit
+    // residual area, then rerun the hard source-ring daylight audit below.
+    if (transformed.kind === "apt" && !transformed.overlay && settings.exactDaylightResidualLevels?.includes(levelIndex) &&
+      !exactApartmentPolygonDaylight(transformed, model.levels[levelIndex].outline, EXACT_POLYGON_FACADE_TOLERANCE)) {
+      return { ...transformed, kind: "residual", label: "no window", exactDaylightConverted: true };
+    }
+    return transformed;
+  });
   const bar = { ...transformOrientedRect({ x: 0, z: 0, w: candidate.w, d: candidate.d }, wing, 0), forceOriented: true };
   const designLayout = { ...local, ...layoutSystemMetadata(localSettings), bars: [localBar], floors: [{ level: 0, bars: [localBar], rects: local.rects }] };
   evaluateLayoutDesign(designLayout, program);
-  return { candidate, wing, bar, local, design: designLayout.design, rects, feasible: local.feasible, seed, level: levelIndex };
+  return { candidate, wing, bar, local, design: designLayout.design, rects, feasible: local.feasible, seed, level: levelIndex,
+    daylightConverted: rects.filter((rect) => rect.exactDaylightConverted).length,
+    daylightResidualArea: rects.filter((rect) => rect.exactDaylightConverted).reduce((sum, rect) => sum + area(rect), 0) };
 }
+function generateExactPolygonWingSetLevel(model, levelIndex, candidates, typology, seed, settings, program) {
+  const outline = model.levels[levelIndex].outline;
+  if (!exactPolygonWingSetValid(candidates, [outline])) {
+    const overlaps = exactPolygonWingOverlapFailures(candidates);
+    throw new Error(`Level ${levelIndex + 1} wing set was rejected: ${overlaps.length ? `overlap ${overlaps.map((failure) => `W${failure.wings[0]}/W${failure.wings[1]} ${failure.area.toFixed(6)} m²`).join(", ")}` : "containment, duplicate or wing-count audit failed"}.`);
+  }
+  const parts = candidates.map((candidate, wingIndex) => generateExactPolygonLevel(model, levelIndex, candidate, typology,
+    (Number(seed) + wingIndex * 104729) >>> 0, settings, program));
+  // Each local plan is generated in its own coordinates. Reindex the rigidly
+  // transformed rectangles so cross-wing contact and vertical audits can
+  // distinguish the wings instead of treating every part as wing zero.
+  const rects = parts.flatMap((part, wingIndex) => part.rects.map((rect) => ({ ...rect, wingIndex })));
+  const bars = parts.map((part, wingIndex) => ({ ...part.bar, wingIndex }));
+  const local = {
+    checks: parts.flatMap((part, wingIndex) => part.local.checks.map((check) => ({ ...check, label: `W${wingIndex + 1}: ${check.label}` }))),
+    feasible: parts.every((part) => part.feasible),
+    maxTravel: Math.max(...parts.map((part) => part.local.maxTravel ?? 0)),
+  };
+  return { candidate: parts[0].candidate, candidates, wing: parts[0].wing, wings: parts.map((part) => part.wing),
+    bar: bars[0], bars, local, locals: parts.map((part) => part.local), design: parts[0].design,
+    designs: parts.map((part) => ({ design: part.design })), rects, feasible: local.feasible, seed, level: levelIndex,
+    generationArea: candidates.reduce((sum, candidate) => sum + candidate.w * candidate.d, 0),
+    daylightConverted: parts.reduce((sum, part) => sum + (part.daylightConverted || 0), 0),
+    daylightResidualArea: parts.reduce((sum, part) => sum + (part.daylightResidualArea || 0), 0),
+    wingCount: candidates.length, multiWing: true };
+}
+function exactJoinedRectSummary(rect) {
+  const center = orientedCenter(rect);
+  return { kind: rect.kind, label: rect.label || "", wingIndex: rect.wingIndex, x: rect.x, z: rect.z,
+    w: rect.w, d: rect.d, angle: normalizedAngleDegrees(rect.angle), center };
+}
+function exactJoinedCorridorPoint(rect, u) {
+  return orientedPoint(rect, u, rect.d / 2);
+}
+function exactJoinedCorridorProjection(rect, point) {
+  const origin = exactJoinedCorridorPoint(rect, 0);
+  const radians = normalizedAngleDegrees(rect.angle) * Math.PI / 180;
+  return (point.x - origin.x) * Math.cos(radians) + (point.z - origin.z) * Math.sin(radians);
+}
+function exactJoinedAttachmentCandidates(option, wingIndex) {
+  const corridor = option.rects.find((rect) => rect.kind === "corridor" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex);
+  if (!corridor) return [];
+  const values = [0, corridor.w];
+  for (const rect of option.rects) {
+    if ((rect.wingIndex ?? 0) !== wingIndex || rect.overlay) continue;
+    if (!["stair", "portal", "lift", "lobby", "entrance"].includes(rect.kind) && !(rect.kind === "residual" && rect.label === "no window")) continue;
+    const projection = exactJoinedCorridorProjection(corridor, orientedCenter(rect));
+    values.push(projection, projection - 1.5, projection + 1.5, projection - 3, projection + 3);
+  }
+  return [...new Set(values.filter((value) => value >= -1e-7 && value <= corridor.w + 1e-7)
+    .map((value) => Math.round(Math.max(0, Math.min(corridor.w, value)) * 1000) / 1000))].sort((a, b) => a - b);
+}
+function exactJoinedStairPolicy(option, policy) {
+  const rects = option.rects;
+  const corridors = [0, 1].map((wingIndex) => rects.find((rect) => rect.kind === "corridor" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex));
+  const stairs = rects.map((rect, index) => ({ rect, index })).filter((entry) => entry.rect.kind === "stair" && !entry.rect.overlay);
+  const removed = new Set(), removedStairs = [], attachmentTargets = [];
+  const modes = [policy % 3, Math.floor(policy / 3) % 3];
+  for (const wingIndex of [0, 1]) {
+    const wingStairs = stairs.filter((entry) => (entry.rect.wingIndex ?? 0) === wingIndex);
+    if (wingStairs.length < 2 || !corridors[1 - wingIndex] || modes[wingIndex] === 0) continue;
+    const otherCenter = orientedCenter(corridors[1 - wingIndex]);
+    wingStairs.sort((a, b) => {
+      const ac = orientedCenter(a.rect), bc = orientedCenter(b.rect);
+      return Math.hypot(ac.x - otherCenter.x, ac.z - otherCenter.z) - Math.hypot(bc.x - otherCenter.x, bc.z - otherCenter.z);
+    });
+    const selected = wingStairs[modes[wingIndex] === 1 ? 0 : wingStairs.length - 1];
+    removed.add(selected.index); removedStairs.push(selected.rect);
+    const corridor = corridors[wingIndex];
+    const portal = rects.find((rect) => rect.kind === "portal" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex && orientedSharedEdge(selected.rect, rect));
+    const coveredEndpoints = [0, corridor.w].filter((u) => portal && orientedCirculationLink(corridor, portal) &&
+      orientedCirculationJoinCoversEnd(corridor, portal, exactJoinedCorridorPoint(corridor, u)));
+    const target = coveredEndpoints.length ? coveredEndpoints[0] : exactJoinedCorridorProjection(corridor, orientedCenter(portal || selected.rect));
+    attachmentTargets.push({ wingIndex, u: target, stair: exactJoinedRectSummary(selected.rect) });
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let index = 0; index < rects.length; index++) {
+      if (removed.has(index) || rects[index].overlay || !["portal", "lobby"].includes(rects[index].kind)) continue;
+      for (const removedIndex of removed) {
+        const shaft = rects[removedIndex];
+        if (!shaft || shaft.kind !== "stair") continue;
+        if (orientedSharedEdge(rects[index], shaft) || orientedOverlapArea(rects[index], shaft) > 0.01) {
+          removed.add(index); changed = true; break;
+        }
+      }
+    }
+  }
+  return { rects: rects.filter((rect, index) => !removed.has(index)).map((rect) => ({ ...rect })),
+    removed: [...removed].map((index) => exactJoinedRectSummary(rects[index])), removedStairs, attachmentTargets,
+    keptStairs: stairs.filter((entry) => !removed.has(entry.index)).map((entry) => exactJoinedRectSummary(entry.rect)) };
+}
+function exactJoinedConnector(a, b, uA, uB, extension, width, policy) {
+  const pa = exactJoinedCorridorPoint(a, uA), pb = exactJoinedCorridorPoint(b, uB);
+  const dx = pb.x - pa.x, dz = pb.z - pa.z, length = Math.hypot(dx, dz);
+  if (length <= 0.1) return null;
+  const ux = dx / length, uz = dz / length, vx = -uz, vz = ux;
+  return { x: pa.x - ux * extension - vx * width / 2, z: pa.z - uz * extension - vz * width / 2,
+    w: length + 2 * extension, d: width, angle: normalizedAngleDegrees(Math.atan2(uz, ux) * 180 / Math.PI),
+    kind: "corridor", label: "J", exactCorridorConnector: true, corridorJoinPolicy: policy,
+    joinedWingIndices: [0, 1], wingIndex: 0, overlay: false };
+}
+function exactJoinedWindowlessResidualRemaining(option, descriptor) {
+  const corridors = [0, 1].map((wingIndex) => option.rects.find((rect) => rect.kind === "corridor" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex));
+  if (corridors.some((rect) => !rect)) return Infinity;
+  const removal = exactJoinedStairPolicy(option, descriptor.policy);
+  const connector = exactJoinedConnector(corridors[0], corridors[1], descriptor.uA, descriptor.uB, descriptor.extension, descriptor.width, descriptor.policy);
+  if (!connector) return Infinity;
+  return removal.rects.filter((rect) => rect.kind === "residual" && rect.label === "no window" && !rect.overlay &&
+    orientedOverlapArea(rect, connector) <= 0.05).reduce((sum, rect) => sum + area(rect), 0);
+}
+function exactJoinedOverlapAllowed(a, b) {
+  return !!(a.exactCorridorConnector || b.exactCorridorConnector) &&
+    [a, b].every((rect) => ["corridor", "gallery", "core"].includes(rect.kind) && !rect.overlay);
+}
+function exactJoinedApartmentSignature(rects) {
+  return rects.filter((rect) => rect.kind === "apt" && !rect.overlay).map((rect) => [
+    rect.wingIndex ?? 0, rect.x, rect.z, rect.w, rect.d, normalizedAngleDegrees(rect.angle),
+    rect.localX, rect.localZ, rect.fac, rect.u, rect.wu, rect.dv, rect.side, ...(rect.moduleWidths || []),
+  ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+function auditExactJoinedSupplierModules(option, rects, settings, levelIndex) {
+  const apartments = rects.filter((rect) => rect.kind === "apt" && !rect.overlay);
+  const dimensionAudit = supplierDimensionAudit(apartments, settings);
+  const depths = apartments.map((rect) => apartmentDepth(rect)).filter(Number.isFinite);
+  const minDepth = depths.length ? Math.min(...depths) : Infinity;
+  const depthNorm = depthNormFor(settings, true, 5);
+  const depthOk = apartments.length > 0 && minDepth >= depthNorm - 1e-9;
+  const wingIndices = [...new Set(apartments.map((rect) => rect.wingIndex ?? 0))].sort((a, b) => a - b);
+  let moduleGridOk = true, moduleWings = 0, comparisons = 0;
+  const gridFailures = [];
+  for (const wingIndex of wingIndices) {
+    const localRects = apartments.filter((rect) => (rect.wingIndex ?? 0) === wingIndex && rect.fac === "u" &&
+      ["min", "max"].includes(rect.side) && Number.isFinite(rect.u)).map((rect) => ({
+        kind: "apt", fac: "u", u: rect.u, wu: rect.wu ?? rect.w, side: rect.side, moduleWidths: rect.moduleWidths,
+      }));
+    if (localRects.length) moduleWings++;
+    const alignment = auditOppositeModuleAlignment(localRects);
+    comparisons += alignment.comparisons;
+    if (!alignment.ok) moduleGridOk = false;
+    const modules = option.locals?.[wingIndex]?.access?.moduleDepths?.[0]?.modules || [];
+    const gridCuts = modules.flatMap((module) => [module.u, module.u + module.width]);
+    for (const rect of localRects) {
+      const cuts = [rect.u];
+      (rect.moduleWidths?.length ? rect.moduleWidths : [rect.wu]).forEach((width) => cuts.push(cuts[cuts.length - 1] + width));
+      if (!gridCuts.length || cuts.some((cut) => !gridCuts.some((gridCut) => Math.abs(cut - gridCut) <= 0.051))) {
+        moduleGridOk = false;
+        gridFailures.push({ wingIndex, u: rect.u, side: rect.side });
+      }
+    }
+  }
+  moduleGridOk = moduleGridOk && moduleWings > 0;
+  const checks = [
+    { label: `L${levelIndex} joined apartment depth ≥ ${depthNorm} m (allowed depths)`, ok: depthOk,
+      detail: Number.isFinite(minDepth) ? `${minDepth.toFixed(3)} m minimum on ${apartments.length} post-join apartments` : "no post-join apartments" },
+    { label: `L${levelIndex} joined opposite module sides and grid cuts`, ok: moduleGridOk,
+      detail: `${comparisons} facing pairs · ${moduleWings} module wings · ${gridFailures.length} grid-cut failures rerun in bar-local coordinates` },
+    { label: `L${levelIndex} joined exact supplier modules and depths`, ok: dimensionAudit.ok,
+      detail: `${dimensionAudit.apartmentCount} apartments · ${dimensionAudit.moduleCount} modules · ${dimensionAudit.missingModules} missing · ${dimensionAudit.badWidths} bad widths · ${dimensionAudit.badDepths} bad depths` },
+  ];
+  return { ok: checks.every((check) => check.ok), checks, dimensionAudit, depthOk, minDepth,
+    moduleGridOk, moduleWings, comparisons, gridFailures };
+}
+function evaluateExactJoinedCorridor(model, option, levelIndex, descriptor, settings) {
+  const { policy, uA, uB, extension, width } = descriptor;
+  const outline = model.levels[levelIndex].outline;
+  const corridors = [0, 1].map((wingIndex) => option.rects.find((rect) => rect.kind === "corridor" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex));
+  if (corridors.some((rect) => !rect)) return { ok: false, reason: "missing-corridor" };
+  const removal = exactJoinedStairPolicy(option, policy);
+  const connector = exactJoinedConnector(corridors[0], corridors[1], uA, uB, extension, width, policy);
+  if (!connector || !exactRectangleInsidePolygon(connector, outline)) return { ok: false, reason: "outside-outline", removal, connector };
+  const conflicts = [];
+  for (const rect of removal.rects) {
+    const overlap = orientedOverlapArea(rect, connector);
+    if (overlap <= 0.05 || rect.overlay || rect.kind === "residual" || exactJoinedOverlapAllowed(rect, connector)) continue;
+    conflicts.push({ rect: exactJoinedRectSummary(rect), overlap });
+  }
+  if (conflicts.length) return { ok: false, reason: "connector-conflict", conflicts, removal, connector };
+  const removedResidual = removal.rects.filter((rect) => rect.kind === "residual" && !rect.overlay && orientedOverlapArea(rect, connector) > 0.05);
+  const rects = removal.rects.filter((rect) => !(rect.kind === "residual" && !rect.overlay && orientedOverlapArea(rect, connector) > 0.05));
+  rects.push(connector);
+  const overlapFailures = [];
+  for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+    const overlap = orientedOverlapArea(rects[i], rects[j]);
+    if (overlap > 0.05 && !exactJoinedOverlapAllowed(rects[i], rects[j])) overlapFailures.push({ a: i, b: j, overlap });
+  }
+  if (overlapFailures.length) return { ok: false, reason: "overlap", overlapFailures, removal, connector };
+  const apartmentsBefore = exactJoinedApartmentSignature(option.rects);
+  const apartmentsAfter = exactJoinedApartmentSignature(rects);
+  if (JSON.stringify(apartmentsBefore) !== JSON.stringify(apartmentsAfter)) return { ok: false, reason: "apartment-geometry-changed", removal, connector };
+  const audit = auditExactJoinedCorridorFloor({ level: levelIndex, rects, bars: option.bars, outline }, levelIndex, settings);
+  const modules = auditExactJoinedSupplierModules(option, rects, settings, levelIndex);
+  const ok = audit.ok && modules.ok;
+  const removedResidualArea = removedResidual.reduce((sum, rect) => sum + area(rect), 0);
+  if (!ok) return { ok: false, reason: audit.ok ? "supplier-audit" : "joined-floor-audit", audit, modules, removal, connector };
+  return { ok: true, reason: "pass", audit, modules, removal, connector, rects,
+    removedResidual: removedResidual.map(exactJoinedRectSummary), removedResidualArea,
+    union: audit.union, commUnion: audit.commUnion, aptArea: audit.aptArea, residualArea: audit.residualArea,
+    implicitResidual: audit.implicitResidual, areaDelta: audit.areaDelta,
+    apartments: apartmentsAfter.length, stairs: rects.filter((rect) => rect.kind === "stair" && !rect.overlay).length };
+}
+function joinExactCorridorSupplierLowerWings(model, options, settings, strategy) {
+  const lowerLevels = strategy.daylightResidualLevels || model.levels.map((level, index) => index).slice(0, -1);
+  if (lowerLevels.length < 2 || lowerLevels.some((levelIndex) => (options[levelIndex].bars || []).length !== 2)) return options;
+  const first = options[lowerLevels[0]];
+  const attachments = [0, 1].map((wingIndex) => exactJoinedAttachmentCandidates(first, wingIndex));
+  const descriptors = [];
+  for (let policy = 1; policy < 9; policy++) {
+    const removal = exactJoinedStairPolicy(first, policy);
+    const stairCount = first.rects.filter((rect) => rect.kind === "stair" && !rect.overlay).length - removal.removedStairs.length;
+    if (stairCount < 2) continue;
+    for (const uA of attachments[0]) for (const uB of attachments[1]) {
+      const us = [uA, uB];
+      if (removal.attachmentTargets.some((target) => Math.abs(us[target.wingIndex] - target.u) > 1.5 + 1e-9)) continue;
+      for (const extension of [0.25, 0.75, 1.5]) for (const width of [2, 1.2]) {
+        const corridors = [0, 1].map((wingIndex) => first.rects.find((rect) => rect.kind === "corridor" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex));
+        const connector = exactJoinedConnector(corridors[0], corridors[1], uA, uB, extension, width, policy);
+        const descriptor = { policy, uA, uB, extension, width, stairCount, length: connector ? connector.w : Infinity };
+        // Prefer the fewest stairs, then the least windowless rectangular
+        // residual across both lower floors, then the shortest connector.
+        // Every candidate still has to pass the full fresh audits below.
+        descriptor.windowlessResidualRemaining = lowerLevels.reduce((sum, levelIndex) =>
+          sum + exactJoinedWindowlessResidualRemaining(options[levelIndex], descriptor), 0);
+        descriptors.push(descriptor);
+      }
+    }
+  }
+  descriptors.sort((a, b) => a.stairCount - b.stairCount || a.windowlessResidualRemaining - b.windowlessResidualRemaining ||
+    a.length - b.length || b.width - a.width || a.extension - b.extension || a.policy - b.policy || a.uA - b.uA || a.uB - b.uB);
+  const failureReasons = new Map();
+  let evaluated = 0;
+  const maxTrials = Math.min(2048, descriptors.length);
+  for (const descriptor of descriptors) {
+    if (evaluated >= maxTrials) break;
+    evaluated++;
+    const reports = lowerLevels.map((levelIndex) => evaluateExactJoinedCorridor(model, options[levelIndex], levelIndex, descriptor, settings));
+    if (reports.every((report) => report.ok)) {
+      const joined = options.slice();
+      reports.forEach((report, reportIndex) => {
+        const levelIndex = lowerLevels[reportIndex], option = options[levelIndex];
+        // Pre-join local checks are not carried forward: the assembly step adds
+        // fresh oriented floor and supplier audits for this changed geometry.
+        joined[levelIndex] = { ...option, rects: report.rects,
+          local: { ...option.local, checks: [], maxTravel: report.audit.escape.maxNearest },
+          feasible: report.ok,
+          join: { ok: true, strategy: strategy.id, ...descriptor, trialCount: evaluated, supplierOk: report.modules.ok,
+            connector: exactJoinedRectSummary(report.connector), removedAccess: report.removal.removed,
+            removedResidual: report.removedResidual, removedResidualArea: report.removedResidualArea,
+            windowlessResidualRemaining: report.rects.filter((rect) => rect.kind === "residual" && rect.label === "no window" && !rect.overlay)
+              .reduce((sum, rect) => sum + area(rect), 0),
+            stairsBefore: option.rects.filter((rect) => rect.kind === "stair" && !rect.overlay).length,
+            stairsAfter: report.stairs, apartments: report.apartments, areaDelta: report.areaDelta,
+            maxTravel: report.audit.escape.maxTravel, maxNearest: report.audit.escape.maxNearest,
+            minStairDistance: report.audit.minStairDistance, deadEnds: report.audit.escape.deadEnds.length } };
+      });
+      return joined;
+    }
+    reports.forEach((report) => failureReasons.set(report.reason, (failureReasons.get(report.reason) || 0) + 1));
+  }
+  const detail = `no constructible joined corridor passed the oriented audits in ${evaluated} deterministic connector trials${failureReasons.size ? ` · ${[...failureReasons.entries()].map(([reason, count]) => `${reason}: ${count}`).join(" · ")}` : ""}`;
+  return options.map((option, levelIndex) => lowerLevels.includes(levelIndex)
+    ? { ...option, feasible: false, join: { ok: false, strategy: strategy.id, trialCount: evaluated, reason: detail } }
+    : option);
+}
+
+function auditExactJoinedCorridorFloor(floor, levelIndex, settings) {
+  const rects = (floor.rects || []).filter((rect) => !rect.overlay);
+  const apartments = rects.filter((rect) => rect.kind === "apt");
+  const stairs = rects.filter((rect) => rect.kind === "stair");
+  const lifts = rects.filter((rect) => rect.kind === "lift");
+  const portals = rects.filter((rect) => rect.kind === "portal");
+  const lobbies = rects.filter((rect) => rect.kind === "lobby");
+  const outline = floor.outline;
+  const circulation = rects.filter((rect) => ["corridor", "gallery", "core"].includes(rect.kind));
+  const doorCirculation = circulation;
+  const containmentFailures = rects.filter((rect) => !exactRectangleInsidePolygon(rect, outline));
+  const daylightFailures = apartments.filter((rect) => !exactApartmentPolygonDaylight(rect, outline, EXACT_POLYGON_FACADE_TOLERANCE));
+  const overlapFailures = [];
+  let approvedCirculationOverlaps = 0;
+  for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+    const overlap = orientedOverlapArea(rects[i], rects[j]);
+    if (overlap <= 0.05) continue;
+    if (exactJoinedOverlapAllowed(rects[i], rects[j])) approvedCirculationOverlaps++;
+    else overlapFailures.push({ a: i, b: j, overlap });
+  }
+  const union = exactOrientedUnionArea(rects);
+  const commUnion = exactOrientedUnionArea(rects.filter((rect) => ["corridor", "gallery", "stair", "portal", "lift", "lobby", "core", "entrance"].includes(rect.kind)));
+  const aptArea = apartments.reduce((sum, rect) => sum + area(rect), 0);
+  const residualArea = rects.filter((rect) => rect.kind === "residual").reduce((sum, rect) => sum + area(rect), 0);
+  const implicitResidual = outline.area - union.area;
+  const areaDelta = aptArea + commUnion.area + residualArea + implicitResidual - outline.area;
+  const areaOk = union.ok && commUnion.ok && implicitResidual >= -0.1 && Math.abs(areaDelta) <= 0.25;
+  const connector = rects.find((rect) => rect.exactCorridorConnector);
+  const wingCorridors = [0, 1].map((wingIndex) => circulation.find((rect) => !rect.exactCorridorConnector && (rect.wingIndex ?? 0) === wingIndex));
+  const connectorWidthsOk = !!connector && wingCorridors.every((rect) => !!rect) && wingCorridors.every((rect) =>
+    Math.abs(connector.d - Math.min(rect.w, rect.d)) <= 0.051);
+  const escape = coreEscapeTravel(rects, true);
+  const system = escape.systems.length === 1 ? escape.systems[0] : null;
+  const liftRequired = settings.liftEnabled !== false;
+  const systemsOk = !!system && system.stairs >= 2 && system.portaledStairs === system.stairs && system.directStairs === 0 &&
+    system.apartments === apartments.length && apartments.length > 0 &&
+    (!liftRequired || (system.lifts >= 1 && system.liftPortaled === system.lifts)) &&
+    (liftRequired || system.liftPortaled === system.lifts);
+  const failedDeadEnds = escape.deadEnds.filter((deadEnd) => !deadEndRuleOk(deadEnd));
+  const weakDoors = apartments.filter((apartment) => Math.max(0, ...doorCirculation.map((circulation) =>
+    orientedSharedEdge(apartment, circulation)?.length || 0)) < MIN_CORR - 1e-9);
+  const weakAccessLinks = [];
+  const accessNodes = rects.filter((rect) => ORIENTED_ACCESS_KINDS.includes(rect.kind) && Number.isInteger(rect.wingIndex));
+  for (let i = 0; i < accessNodes.length; i++) for (let j = i + 1; j < accessNodes.length; j++) {
+    const a = accessNodes[i], b = accessNodes[j];
+    if (![a, b].some((rect) => ["stair", "lift", "portal", "lobby", "entrance"].includes(rect.kind))) continue;
+    const shared = orientedSharedEdge(a, b);
+    if (shared && shared.length < MIN_CORR - 1e-9) weakAccessLinks.push({ a: a.kind, b: b.kind, width: shared.length });
+  }
+  const requiredLinksOk = stairs.every((stair) => portals.some((portal) => (orientedSharedEdge(stair, portal)?.length || 0) >= MIN_CORR - 1e-9)) &&
+    portals.every((portal) => doorCirculation.some((circulation) => (orientedSharedEdge(portal, circulation)?.length || 0) >= MIN_CORR - 1e-9)) &&
+    lifts.every((lift) => lobbies.some((lobby) => (orientedSharedEdge(lift, lobby)?.length || 0) >= MIN_CORR - 1e-9)) &&
+    lobbies.every((lobby) => doorCirculation.some((circulation) => (orientedSharedEdge(lobby, circulation)?.length || 0) >= MIN_CORR - 1e-9));
+  const badCirculationWidths = circulation.filter((rect) => Math.min(rect.w, rect.d) < MIN_CORR - 1e-9 || Math.min(rect.w, rect.d) > 4 + 1e-9);
+  let minStairDistance = stairs.length > 1 ? Infinity : 0;
+  for (let i = 0; i < stairs.length; i++) for (let j = i + 1; j < stairs.length; j++) {
+    const a = orientedCenter(stairs[i]), b = orientedCenter(stairs[j]);
+    minStairDistance = Math.min(minStairDistance, Math.hypot(a.x - b.x, a.z - b.z));
+  }
+  const components = orientedAccessComponents(rects);
+  const joinedComponent = components.find((members) => members.some((rect) => rect.exactCorridorConnector)) || components[0] || [];
+  const joinedComponentSet = new Set(joinedComponent);
+  const entrances = levelIndex === 0 ? rects.filter((rect) => rect.kind === "entrance") : [];
+  const entranceReports = entrances.map((entrance) => {
+    const center = orientedCenter(entrance);
+    return { entrance, connected: joinedComponentSet.has(entrance),
+      width: Math.max(0, ...doorCirculation.map((circulation) => orientedSharedEdge(entrance, circulation)?.length || 0)),
+      facade: [0, 1, 2, 3].some((edge) => exactRectangleEdgeOnPolygon(entrance, edge, outline, EXACT_POLYGON_FACADE_TOLERANCE)),
+      apartmentHits: apartments.filter((apartment) => orientedOverlapArea(entrance, apartment) > 0.01).length,
+      snapOk: !entrance.snapRequired || entrance.snapOk === true,
+      nearestStair: stairs.length ? Math.min(...stairs.map((stair) => {
+        const other = orientedCenter(stair); return Math.hypot(center.x - other.x, center.z - other.z);
+      })) : Infinity };
+  });
+  const groundOk = levelIndex !== 0 || (entranceReports.length > 0 && entranceReports.every((report) =>
+    report.connected && report.facade && report.width >= MIN_CORR - 1e-9 && report.nearestStair <= MAX_ENTRANCE_STAIR + 1e-9));
+  const groundImpactOk = levelIndex !== 0 || (entranceReports.length > 0 && entranceReports.every((report) =>
+    report.apartmentHits <= 1 && report.snapOk));
+  const routesOk = escape.unconnected === 0 && Number.isFinite(escape.maxTravel);
+  const checks = [
+    { label: `L${levelIndex} joined containment on the exact source ring`, ok: containmentFailures.length === 0,
+      detail: `${rects.length} drawn rectangles checked · ${containmentFailures.length} outside` },
+    { label: `L${levelIndex} joined source-ring apartment daylight`, ok: daylightFailures.length === 0,
+      detail: `${apartments.length} apartments checked · ${daylightFailures.length} without a source facade` },
+    { label: `L${levelIndex} joined access geometry without unapproved overlaps`, ok: overlapFailures.length === 0,
+      detail: `${approvedCirculationOverlaps} approved circulation junctions · ${overlapFailures.length} unapproved overlaps` },
+    { label: `L${levelIndex} joined footprint and union area reconciled`, ok: areaOk,
+      detail: `Δ ${areaDelta.toFixed(6)} m² · ${implicitResidual.toFixed(3)} m² exact residual · union ${union.ok && commUnion.ok ? "ok" : "failed"}` },
+    { label: `L${levelIndex} joined corridor system, stairs and lifts`, ok: systemsOk,
+      detail: system ? `${system.apartments} apartments · ${system.portaledStairs}/${system.stairs} portaled stairs · ${system.liftPortaled}/${system.lifts} portaled lifts · ${escape.systems.length} system` : `${escape.systems.length} separate circulation systems` },
+    { label: `L${levelIndex} joined second escape direction`, ok: routesOk,
+      detail: `${escape.unconnected} unconnected doors · second stair ${Number.isFinite(escape.maxTravel) ? `${escape.maxTravel.toFixed(1)} m` : "not everywhere"}` },
+    { label: `L${levelIndex} joined drawn dead-end rule`, ok: failedDeadEnds.length === 0,
+      detail: `${escape.deadEnds.length} drawn dead ends · ${failedDeadEnds.length} without a landing stair or one-apartment exception` },
+    { label: `L${levelIndex} joined apartment and access door widths ≥ ${MIN_CORR} m`, ok: weakDoors.length === 0 && weakAccessLinks.length === 0 && requiredLinksOk,
+      detail: `${weakDoors.length} weak apartment doors · ${weakAccessLinks.length} weak access contacts · portals and lobbies ${requiredLinksOk ? "pass" : "fail"}` },
+    { label: `L${levelIndex} joined circulation widths ${MIN_CORR}–4 m`, ok: badCirculationWidths.length === 0,
+      detail: badCirculationWidths.length ? `${badCirculationWidths.length} circulation rectangles outside the width band` : `${circulation.length} corridor rectangles checked` },
+    { label: `L${levelIndex} joined connector continues both corridor widths`, ok: connectorWidthsOk,
+      detail: connector && wingCorridors.every((rect) => !!rect) ? `connector ${connector.d.toFixed(3)} m · wings ${wingCorridors.map((rect) => Math.min(rect.w, rect.d).toFixed(3)).join(" / ")} m` : "connector or one wing corridor missing" },
+    { label: `L${levelIndex} joined stair spacing ≥ ${MIN_STAIR_GAP} m`, ok: minStairDistance >= MIN_STAIR_GAP - 1e-9,
+      detail: `closest pair ${Number.isFinite(minStairDistance) ? `${minStairDistance.toFixed(2)} m` : "n/a"}` },
+  ];
+  if (levelIndex === 0) checks.push(
+    { label: "L0 joined ground entrances, facades and stair proximity", ok: groundOk,
+      detail: entranceReports.length ? entranceReports.map((report) => `${report.connected ? "connected" : "disconnected"} · ${report.facade ? "facade" : "no facade"} · ${report.width.toFixed(2)} m door · ${Number.isFinite(report.nearestStair) ? `${report.nearestStair.toFixed(1)} m to stair` : "no stair"}`).join(" · ") : "no ground entrance" },
+    { label: "L0 joined ground entrance impact and module snap", ok: groundImpactOk,
+      detail: entranceReports.length ? entranceReports.map((report) => `${report.apartmentHits} apartment hits · ${report.snapOk ? "grid/modules ok" : "snap failed"}`).join(" · ") : "no ground entrance" }
+  );
+  return { ok: checks.every((check) => check.ok), checks, escape, systemsOk, routesOk, failedDeadEnds,
+    weakDoors, weakAccessLinks, requiredLinksOk, badCirculationWidths, minStairDistance, entranceReports, groundOk, groundImpactOk,
+    containmentFailures, daylightFailures, overlapFailures, approvedCirculationOverlaps, connectorWidthsOk,
+    union, commUnion, aptArea, residualArea, implicitResidual, areaDelta, areaOk };
+}
+
 function exactPolygonFailureLayout(model, typology, seed, settings, message) {
   const floors = model.levels.map((level, index) => ({ level: index, rects: [], bars: [], outline: level.outline,
     apts: 0, aptArea: 0, commArea: 0, otherArea: level.outline.area, outlineResidualArea: level.outline.area, allocated: 0 }));
@@ -6734,10 +7682,13 @@ function exactPolygonFailureLayout(model, typology, seed, settings, message) {
     stairContinuity: auditStairGroundContinuity(floors), note: "Exact outline generation failed explicitly; no rectangular substitution was made.",
     maxTravel: Infinity, aptCount: 0, aptTotal: 0, commTotal: 0, otherTotal: floors.reduce((sum, floor) => sum + floor.otherArea, 0),
     daylightLongest: 0, efficiency: 0, polygonMode: true, oriented: true, orientedDesignParts: [], polygonEvaluationCount: 1,
+    polygonWingCounts: floors.map(() => 0), multiWing: false, maxPolygonWingsPerLevel: 0,
     polygonResidualRegions: floors.length, polygonSmallResidualRegions: floors.filter((floor) => floor.outlineResidualArea < SMALL_RESIDUAL_MIN_AREA).length };
 }
 function assembleExactPolygonLayout(model, options, typology, seed, settings, program, strategy) {
   const commKinds = ["corridor", "gallery", "stair", "portal", "lift", "lobby", "core", "entrance"];
+  const facadeTolerance = typology === "corridor" && settings.modular && settings.layoutSystem === "supplier"
+    ? EXACT_POLYGON_FACADE_TOLERANCE : EXACT_POLYGON_TOLERANCE;
   const floors = options.map((option, levelIndex) => {
     const outline = model.levels[levelIndex].outline;
     const rects = option.rects;
@@ -6745,46 +7696,111 @@ function assembleExactPolygonLayout(model, options, typology, seed, settings, pr
     const circulation = rects.filter((rect) => commKinds.includes(rect.kind) && !rect.overlay);
     const residual = rects.filter((rect) => rect.kind === "residual" && !rect.overlay);
     const sum = (list) => list.reduce((total, rect) => total + area(rect), 0);
-    const aptArea = sum(apartments), commArea = sum(circulation), residualArea = sum(residual);
-    const allocated = rects.filter((rect) => !rect.overlay).reduce((total, rect) => total + area(rect), 0);
+    const joined = !!option.join?.ok;
+    const union = joined ? exactOrientedUnionArea(rects) : null;
+    const commUnion = joined ? exactOrientedUnionArea(circulation) : null;
+    const aptArea = sum(apartments), residualArea = sum(residual);
+    const commArea = joined ? commUnion.area : sum(circulation);
+    const allocated = joined ? union.area : rects.filter((rect) => !rect.overlay).reduce((total, rect) => total + area(rect), 0);
     const implicitResidual = outline.area - allocated;
-    return { level: levelIndex, rects, bars: [option.bar], outline, apts: apartments.length, aptArea, commArea,
+    const reconciliationDelta = aptArea + commArea + residualArea + implicitResidual - outline.area;
+    const floorBars = option.bars || [option.bar];
+    return { level: levelIndex, rects, bars: floorBars, outline, apts: apartments.length, aptArea, commArea,
       otherArea: residualArea + Math.max(0, implicitResidual), outlineResidualArea: implicitResidual, allocated,
-      generationArea: option.candidate.area, exteriorDaylight: apartments.filter((rect) => exactApartmentPolygonDaylight(rect, outline)).length,
-      longestDaylight: apartments.filter((rect) => exactApartmentLongestPolygonDaylight(rect, outline)).length };
+      joined, join: option.join || null, unionOk: joined ? union.ok && commUnion.ok : true, reconciliationDelta,
+      generationArea: option.generationArea ?? option.candidate.area, wingCount: floorBars.length,
+      exteriorDaylight: apartments.filter((rect) => exactApartmentPolygonDaylight(rect, outline, facadeTolerance)).length,
+      longestDaylight: apartments.filter((rect) => exactApartmentLongestPolygonDaylight(rect, outline, facadeTolerance)).length };
   });
   const checks = [];
-  options.forEach((option, levelIndex) => option.local.checks.forEach((check) => checks.push({ ...check, label: `L${levelIndex}: ${check.label}` })));
+  options.forEach((option, levelIndex) => {
+    if (option.join?.ok) return;
+    option.local.checks.forEach((check) => checks.push({ ...check, label: `L${levelIndex}: ${check.label}` }));
+  });
   const containmentFailures = [];
   floors.forEach((floor) => floor.rects.forEach((rect, rectIndex) => {
     if (!rect.overlay && !exactRectangleInsidePolygon(rect, floor.outline)) containmentFailures.push(`L${floor.level} rect ${rectIndex + 1}`);
   }));
   const overlapFailures = [];
+  let approvedCirculationOverlaps = 0;
   floors.forEach((floor) => {
     const drawn = floor.rects.filter((rect) => !rect.overlay);
     for (let i = 0; i < drawn.length; i++) for (let j = i + 1; j < drawn.length; j++) {
       const overlap = orientedOverlapArea(drawn[i], drawn[j]);
-      if (overlap > 0.05) overlapFailures.push(`L${floor.level} rect ${i + 1}/${j + 1}: ${overlap.toFixed(2)} m²`);
+      if (overlap <= 0.05) continue;
+      if (floor.joined && exactJoinedOverlapAllowed(drawn[i], drawn[j])) { approvedCirculationOverlaps++; continue; }
+      overlapFailures.push(`L${floor.level} rect ${i + 1}/${j + 1}: ${overlap.toFixed(2)} m²`);
     }
   });
-  const coverageFailures = floors.filter((floor) => floor.outlineResidualArea < -0.1 || Math.abs(floor.allocated - floor.generationArea) > 0.2 ||
-    Math.abs(floor.aptArea + floor.commArea + floor.otherArea - floor.outline.area) > 0.25);
-  const daylightFailures = floors.flatMap((floor) => floor.rects.filter((rect) => rect.kind === "apt" && !rect.overlay && !exactApartmentPolygonDaylight(rect, floor.outline))
+  const coverageFailures = floors.filter((floor) => {
+    const outlineDelta = Math.abs(floor.aptArea + floor.commArea + floor.otherArea - floor.outline.area) > 0.25;
+    if (floor.joined) return floor.outlineResidualArea < -0.1 || outlineDelta || !floor.unionOk || Math.abs(floor.reconciliationDelta) > 0.25;
+    return floor.outlineResidualArea < -0.1 || Math.abs(floor.allocated - floor.generationArea) > 0.2 || outlineDelta;
+  });
+  const daylightFailures = floors.flatMap((floor) => floor.rects.filter((rect) => rect.kind === "apt" && !rect.overlay && !exactApartmentPolygonDaylight(rect, floor.outline, facadeTolerance))
     .map((rect) => `L${floor.level} apartment at (${round1(orientedCenter(rect).x)}, ${round1(orientedCenter(rect).z)})`));
   const continuity = auditStairGroundContinuity(floors);
+  const maxWingCount = Math.max(0, ...floors.map((floor) => floor.bars.length));
+  const crossWing = maxWingCount > 1 ? orientedCrossWingAudit(floors, Array.from({ length: maxWingCount }, () => typology)) : null;
   checks.push(
     { label: "Drawn geometry inside each exact imported outline", ok: containmentFailures.length === 0,
       detail: containmentFailures.length ? containmentFailures.slice(0, 8).join(" · ") : `${floors.length} per-level rings checked without bounding-box substitution` },
-    { label: "Drawn rectangles do not overlap inside the exact outline", ok: overlapFailures.length === 0,
-      detail: overlapFailures.length ? overlapFailures.slice(0, 8).join(" · ") : "every non-overlay drawn rectangle pair has no positive-area overlap" },
+    { label: approvedCirculationOverlaps ? "Drawn rectangles do not overlap except approved circulation junctions" : "Drawn rectangles do not overlap inside the exact outline", ok: overlapFailures.length === 0,
+      detail: overlapFailures.length ? overlapFailures.slice(0, 8).join(" · ") : approvedCirculationOverlaps
+        ? `${approvedCirculationOverlaps} circulation-only junction overlaps counted as union area · every apartment, shaft, portal, lift, lobby, entrance and residual pair remains overlap-free`
+        : "every non-overlay drawn rectangle pair has no positive-area overlap" },
     { label: "Exact polygon area reconciliation", ok: coverageFailures.length === 0,
-      detail: coverageFailures.length ? coverageFailures.map((floor) => `L${floor.level}: ${floor.outlineResidualArea.toFixed(2)} m² unallocated`).join(" · ") : floors.map((floor) => `L${floor.level} ${floor.outline.area.toFixed(3)} m² = ${floor.allocated.toFixed(3)} drawn + ${Math.max(0, floor.outlineResidualArea).toFixed(3)} exact residual`).join(" · ") },
+      detail: coverageFailures.length ? coverageFailures.map((floor) => `L${floor.level}: ${floor.outlineResidualArea.toFixed(2)} m² unallocated · Δ ${floor.reconciliationDelta.toFixed(3)} m² · union ${floor.unionOk ? "ok" : "failed"}`).join(" · ") : floors.map((floor) => `L${floor.level} ${floor.outline.area.toFixed(3)} m² = ${floor.allocated.toFixed(3)} drawn + ${Math.max(0, floor.outlineResidualArea).toFixed(3)} exact residual`).join(" · ") },
     { label: "Apartment daylight on imported exterior edges", ok: daylightFailures.length === 0,
       detail: daylightFailures.length ? daylightFailures.slice(0, 8).join(" · ") : "every drawn apartment has a full edge on its own level's source ring" },
     { label: "Stair shafts continuous to ground floor", ok: continuity.ok, detail: stairContinuityDetail(continuity) },
     { label: "Exact outline generation scope", info: true, ok: true,
       detail: "Conservative fully contained rectangular infill only · all remaining source-polygon area is explicit leftover · non-rectangular infill is rejected, never approximated" }
   );
+  options.forEach((option, levelIndex) => {
+    if (!option.join) return;
+    if (!option.join.ok) {
+      checks.push({ label: `L${levelIndex} joined lower corridor connection`, ok: false, detail: option.join.reason });
+      return;
+    }
+    const audit = auditExactJoinedCorridorFloor(floors[levelIndex], levelIndex, settings);
+    const supplierAudit = auditExactJoinedSupplierModules(option, floors[levelIndex].rects, settings, levelIndex);
+    floors[levelIndex].joinedAudit = audit;
+    floors[levelIndex].joinedSupplierAudit = supplierAudit;
+    checks.push(...audit.checks, ...supplierAudit.checks);
+    checks.push({ label: `L${levelIndex} joined corridor connector`, info: true, ok: audit.ok && supplierAudit.ok,
+      detail: `${option.join.connector.w.toFixed(2)} m long × ${option.join.connector.d.toFixed(2)} m wide · stairs ${option.join.stairsBefore} → ${option.join.stairsAfter} · ${option.join.removedAccess.filter((rect) => rect.kind === "stair").length} inner stair/portal set removed · ${option.join.removedResidualArea.toFixed(1)} m² residual replaced · ${option.join.windowlessResidualRemaining.toFixed(1)} m² windowless residual remains · ${option.join.trialCount} deterministic trials · area Δ ${option.join.areaDelta.toFixed(3)} m²` });
+  });
+  const daylightConverted = options.reduce((sum, option) => sum + (option.daylightConverted || 0), 0);
+  const daylightResidualArea = options.reduce((sum, option) => sum + (option.daylightResidualArea || 0), 0);
+  if (daylightConverted > 0) checks.push({ label: "Exact-outline daylight residual conversion", info: true, ok: true,
+    detail: `${daylightConverted} local apartment${daylightConverted === 1 ? "" : "s"} without a source-ring facade became explicit residual · ${daylightResidualArea.toFixed(3)} m² · every remaining drawn apartment passes the hard daylight audit` });
+  if (strategy.corridorSupplierLowerCommon) {
+    const emptiedWings = (strategy.daylightResidualLevels || []).flatMap((levelIndex) => {
+      const floor = floors[levelIndex];
+      return floor.bars.map((bar, wingIndex) => ({ bar, wingIndex: bar.wingIndex ?? wingIndex })).filter(({ wingIndex }) =>
+        !floor.rects.some((rect) => rect.kind === "apt" && !rect.overlay && (rect.wingIndex ?? 0) === wingIndex))
+        .map(({ wingIndex }) => `L${levelIndex} W${wingIndex + 1}`);
+    });
+    checks.push({ label: "Daylight conversion leaves apartments in every lower-level corridor wing", ok: emptiedWings.length === 0,
+      detail: emptiedWings.length ? emptiedWings.join(" · ") : "every shared lower-level generation wing retains at least one source-daylit apartment" });
+  }
+  if (maxWingCount > 1) {
+    const wingOverlapFailures = floors.flatMap((floor) => exactPolygonWingOverlapFailures(floor.bars)
+      .map((failure) => `L${floor.level} W${failure.wings[0]}/W${failure.wings[1]}: ${failure.area.toFixed(6)} m²`));
+    checks.push(
+      { label: "Generation wing footprints do not overlap", ok: wingOverlapFailures.length === 0,
+        detail: wingOverlapFailures.length ? wingOverlapFailures.slice(0, 8).join(" · ") : `${floors.map((floor) => `L${floor.level} ${floor.bars.length}`).join(" / ")} wings per level · touching is allowed, positive-area overlap is rejected` },
+      { label: "Cross-wing stair spacing ≥ 15 m within connected systems", ok: crossWing.spacing.length === 0,
+        detail: crossWing.spacing.length ? crossWing.spacing.slice(0, 8).map((item) => `L${item.level} wings ${item.wings.join("/")}: ${round1(item.distance)} m`).join(" · ") : `${crossWing.connections} connected cross-wing level system${crossWing.connections === 1 ? "" : "s"} checked` }
+    );
+    if (typology === "portiek") checks.push({ label: "Portiek wings remain disconnected", ok: crossWing.portiek.length === 0,
+      detail: crossWing.portiek.length ? crossWing.portiek.slice(0, 8).map((item) => `L${item.level} wings ${item.wings.join("/")}`).join(" · ") : "no shared access geometry between portiek wings" });
+  }
+  if (model.continuousSides) checks.push({
+    label: "Continuous geometric sides at arbitrary angles", info: true, ok: true,
+    detail: `${model.geometricSideCount} sides extracted · ${model.nonOrthogonalSideCount} non-orthogonal · ${model.sidesWithContinuousCandidates}/${model.geometricSideCount} sides with contained candidates · ${model.continuousSideCandidateCount} side-aligned candidates · ${strategy.multiWing ? `multi-wing strategy selected · ${strategy.id}` : strategy.continuous ? "continuous-side strategy selected" : "base strategy selected; continuous alternatives remain in the search"}`
+  });
   if (typology === "rowhouses" && model.levels.length > 3) checks.push({ label: "Rowhouse level cap", ok: false, detail: `${model.levels.length} imported levels exceed the existing three-level rowhouse generator cap.` });
   if (typology === "portiek") {
     const topM = (model.levels.length - 1) * model.floorHeight;
@@ -6813,6 +7829,9 @@ function assembleExactPolygonLayout(model, options, typology, seed, settings, pr
   const hardChecksOk = checks.every((check) => check.info || check.ok);
   const feasible = options.every((option) => option.feasible) && hardChecksOk && continuity.ok && aptCount > 0;
   const outlineAreaTotal = floors.reduce((sum, floor) => sum + floor.outline.area, 0);
+  const joinedCorridors = options.map((option, levelIndex) => option.join ? { level: levelIndex, ...option.join } : null).filter(Boolean);
+  const joinedSummary = joinedCorridors.filter((join) => join.ok).map((join) =>
+    `L${join.level} ${join.stairsBefore}→${join.stairsAfter} stairs · ${join.connector.w.toFixed(1)}×${join.connector.d.toFixed(1)} m connector`).join(" · ");
   return { typology, label: `${TYPE_LABEL[typology] || typology} · exact polygon outline`, seed: Number(seed) >>> 0,
     bars: floors[0]?.bars || [], W: model.bounds.W, D: model.bounds.D, modular: !!settings.modular, snapGrid: settings.snapGrid !== false,
     liftEnabled: settings.liftEnabled !== false, floors, footprintArea: model.levels[0].outline.area, outlineAreaTotal,
@@ -6820,34 +7839,54 @@ function assembleExactPolygonLayout(model, options, typology, seed, settings, pr
     liftMandatoryReason: liftMandatory ? (typology === "core" ? "central core layouts always need one" : `the top floor is ${round1(topFloorM)} m, above 10 m`) : "",
     liftCount: Math.max(0, ...floors.map((floor) => floor.rects.filter((rect) => rect.kind === "lift" && !rect.overlay).length)),
     ...layoutSystemMetadata(settings), ...(settings.endApts === false ? {} : { endApts: true }), rects: floors[0]?.rects || [], groundRects: floors[0]?.rects || [],
-    checks, feasible, stairContinuity: continuity, note: `${strategy.id} · exact per-level source rings preserved · ${floors.map((floor) => `L${floor.level} ${floor.outline.area.toFixed(1)} m²`).join(" / ")} · unallocated source-polygon area remains leftover`,
-    maxTravel: Math.max(...options.map((option) => option.local.maxTravel ?? 0)), access: { kind: "exact-polygon-levels", strategy: strategy.id },
-    oriented: true, orientedDesignParts: options.map((option) => ({ design: option.design })), polygonMode: true, polygonStrategy: strategy.id,
+    checks, feasible, stairContinuity: continuity, note: `${strategy.id} · exact per-level source rings preserved · ${floors.map((floor) => `L${floor.level} ${floor.outline.area.toFixed(1)} m² / ${floor.bars.length} wing${floor.bars.length === 1 ? "" : "s"}`).join(" · ")}${joinedSummary ? ` · joined ${joinedSummary}` : ""} · unallocated source-polygon area remains leftover`,
+    maxTravel: Math.max(...options.map((option) => option.local.maxTravel ?? 0)), access: { kind: "exact-polygon-levels", strategy: strategy.id, wingCounts: floors.map((floor) => floor.bars.length) },
+    joinedCorridors,
+    oriented: true, orientedDesignParts: options.flatMap((option) => option.designs || [{ design: option.design }]), polygonMode: true, polygonStrategy: strategy.id,
+    polygonWingCounts: floors.map((floor) => floor.bars.length), multiWing: maxWingCount > 1, maxPolygonWingsPerLevel: maxWingCount,
+    continuousSides: !!model.continuousSides, continuousStrategySelected: !!strategy.continuous,
+    geometricSideCount: model.geometricSideCount, nonOrthogonalSideCount: model.nonOrthogonalSideCount,
+    sidesWithContinuousCandidates: model.sidesWithContinuousCandidates,
+    continuousSideCandidateCount: model.continuousSideCandidateCount,
     polygonResidualRegions: floors.filter((floor) => floor.outlineResidualArea > 1e-6).length,
     polygonSmallResidualRegions: floors.filter((floor) => floor.outlineResidualArea > 1e-6 && floor.outlineResidualArea < SMALL_RESIDUAL_MIN_AREA).length,
+    exactDaylightConverted: daylightConverted, exactDaylightResidualArea: daylightResidualArea,
     nFloors: floors.length, aptCount, aptTotal, commTotal, otherTotal, daylightLongest: apartmentUnits ? longestOk / apartmentUnits : 0,
     efficiency: aptTotal / Math.max(1, aptTotal + commTotal + otherTotal), outlineFloorHeight: model.floorHeight };
 }
 function generateExactPolygonLayout({ model, typology, seed, modular, endApts = true, program = DEFAULT_PROGRAM, snapGrid = true, liftEnabled = true,
   layoutSystem = "free", gridSize = DEFAULT_GRID, allowedWidths = [], allowedDepths = [], preferredWidths = [], targetAptCount = null }) {
   const settings = { modular: !!modular, endApts, snapGrid, liftEnabled, layoutSystem, gridSize: gridSizeFor({ gridSize }),
+    prototypeSides: !!model.continuousSides,
     allowedWidths: normalizedDimensions(allowedWidths), allowedDepths: normalizedDimensions(allowedDepths), preferredWidths: normalizedDimensions(preferredWidths) };
   const types = typology === "auto" ? GEN_TYPES : [typology];
   if (types.some((type) => !GEN_TYPES.includes(type))) throw new Error(`Unknown typology ${typology}.`);
-  const strategyCount = typology === "auto" ? 2 : 6;
-  const strategies = exactPolygonStrategies(model, strategyCount, typology !== "auto");
+  const strategyCount = typology === "auto" ? 5 : 7;
+  const strategies = typology === "corridor" && settings.modular && settings.layoutSystem === "supplier"
+    ? exactPolygonCorridorSupplierStrategies(model, strategyCount, settings)
+    : exactPolygonStrategies(model, strategyCount, typology !== "auto");
   const candidates = [];
   let evaluationCount = 0;
   for (const strategy of strategies) {
+    const strategySeedOffset = Number.isFinite(strategy.seedOffset) ? strategy.seedOffset : strategy.id.length;
+    const strategySettings = strategy.daylightResidualLevels
+      ? { ...settings, exactDaylightResidualLevels: strategy.daylightResidualLevels }
+      : settings;
     for (const [typeIndex, type] of types.entries()) {
       try {
-        const options = model.levels.map((level, levelIndex) => {
+        const generatedOptions = model.levels.map((level, levelIndex) => {
           const optionSeed = strategy.common
-            ? (Number(seed) + typeIndex * 15485863 + strategy.id.length * 7919) >>> 0
-            : (Number(seed) + typeIndex * 15485863 + levelIndex * 104729 + strategy.id.length * 7919) >>> 0;
-          return generateExactPolygonLevel(model, levelIndex, strategy.choices[levelIndex], type, optionSeed, settings, program);
+            ? (Number(seed) + typeIndex * 15485863 + strategySeedOffset * 7919) >>> 0
+            : (Number(seed) + typeIndex * 15485863 + levelIndex * 104729 + strategySeedOffset * 7919) >>> 0;
+          const choice = strategy.choices[levelIndex];
+          return Array.isArray(choice)
+            ? generateExactPolygonWingSetLevel(model, levelIndex, choice, type, optionSeed, strategySettings, program)
+            : generateExactPolygonLevel(model, levelIndex, choice, type, optionSeed, strategySettings, program);
         });
-        const layout = assembleExactPolygonLayout(model, options, type, seed, settings, program, strategy);
+        const options = strategy.corridorSupplierJoined && type === "corridor"
+          ? joinExactCorridorSupplierLowerWings(model, generatedOptions, strategySettings, strategy)
+          : generatedOptions;
+        const layout = assembleExactPolygonLayout(model, options, type, seed, strategySettings, program, strategy);
         evaluateLayoutEvaluation(layout, program, { targetAptCount });
         layout.polygonEvaluationCount = 1;
         candidates.push(layout);
@@ -7041,6 +8080,8 @@ export default function App() {
   const [programError, setProgramError] = useState("");
 
   const isPolygon = !!volume.exactOutlines && Array.isArray(volume.outlines);
+  const extractedSides = isPolygon ? volume.outlines.flatMap((outline) => extractPolygonGeometricSides(outline)) : [];
+  const nonOrthogonalSides = extractedSides.filter(geometricSideIsNonOrthogonal).length;
   const modular = layoutSystem === "supplier";
   const cornerEligible = !isPolygon && cornerOptimizationEligible({ bars: volume.bars, floorsN: Math.max(1, Math.min(12, Math.round(volume.h / FLOOR_H))),
     typology, modular, endApts: true, program, layoutSystem });
@@ -7153,11 +8194,14 @@ export default function App() {
         setVolume(v);
         setObjError("");
         setOutlineError("");
-        setPendingOutline(false);
+        setPendingOutline(true);
+        setProgramError("");
       } catch (err) {
-        setObjError("Could not parse OBJ: no vertex (v) lines found.");
+        setObjError(err instanceof Error ? err.message : "Could not parse the OBJ mesh.");
+        setPendingOutline(false);
       }
     };
+    reader.onerror = () => setObjError("Could not read the selected OBJ file.");
     reader.readAsText(f);
     e.target.value = "";
   };
@@ -7246,6 +8290,7 @@ export default function App() {
               {isPolygon && <div className="mt-3 rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs">
                 <div className="font-semibold text-slate-200">Exact per-level outlines</div>
                 <p className="mt-1 text-slate-400">Rectangular wing editing is disabled. Each imported ring is the hard footprint for its own level; press Generate to apply this pending import.</p>
+                <p className="mt-2 rounded border border-slate-700 bg-slate-950/60 px-2 py-1.5 text-slate-300">Automatic extraction: {extractedSides.length} sides · {nonOrthogonalSides} non-orthogonal. Every ring edge is retained at its actual angle; collinear runs are merged.</p>
                 <ul className="mt-2 space-y-1">
                   {volume.outlines.map((outline) => <li key={outline.level} className="flex justify-between gap-3 border-t border-slate-800 pt-1">
                     <span>{outline.level === 0 ? "Ground" : `L${outline.level}`} · {outline.points.length} vertices</span>
@@ -7265,7 +8310,7 @@ export default function App() {
               </div>
               {objError && <p className="mt-1 text-xs text-red-400">{objError}</p>}
               {outlineError && <p role="alert" className="mt-1 text-xs text-red-400">{outlineError}</p>}
-              {pendingOutline && <p className="mt-2 rounded-lg border border-amber-700/50 bg-amber-400/10 px-3 py-2 text-xs text-amber-200">Exact outline imported. The current plan is unchanged until you press Generate.</p>}
+              {pendingOutline && <p className="mt-2 rounded-lg border border-amber-700/50 bg-amber-400/10 px-3 py-2 text-xs text-amber-200">Exact per-level outlines imported. The current plan is unchanged until you press Generate.</p>}
               <p className="mt-2 text-xs text-slate-400">
                 Active: <span className="text-slate-200">{volume.source}</span>: {volume.W} × {volume.D} m overall, height {volume.h} m ≈ {floorsN} floors
                 {isPolygon ? ` · ${volume.outlines.length} exact per-level ring${volume.outlines.length === 1 ? "" : "s"} · floor height ${volume.outlineFloorHeight} m` : ` · ${volume.bars.length} wing${volume.bars.length === 1 ? "" : "s"}`}
@@ -7435,10 +8480,10 @@ export default function App() {
             <section className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-sm font-semibold">Continuous geometric sides (experimental)</div>
-                <div className="text-xs text-slate-400">{isPolygon ? "Unavailable for exact polygon outlines · rectangular continuous-side proposals are not substituted for the imported rings" : "Default on · non-modular corridor layouts with a program and uniform floors · compatible exposed edges continue across wing boundaries · other modes keep legacy generation"}</div>
+                <div className="text-xs text-slate-400">{isPolygon ? "Default on · extracts every exact-ring side at any angle and adds contained side-aligned candidates · up to four audited non-overlapping generation wings per level · all other source area remains explicit residual" : "Default on · non-modular corridor layouts with a program and uniform floors · compatible exposed edges continue across wing boundaries · other modes keep legacy generation"}</div>
               </div>
-              <button role="switch" aria-label="Continuous geometric sides" aria-checked={continuousSides} disabled={isPolygon} onClick={() => setContinuousSides(!continuousSides)}
-                className={`w-12 h-7 shrink-0 rounded-full p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${continuousSides ? "bg-amber-400" : "bg-slate-700"}`}>
+              <button role="switch" aria-label="Continuous geometric sides" aria-checked={continuousSides} onClick={() => setContinuousSides(!continuousSides)}
+                className={`w-12 h-7 shrink-0 rounded-full p-1 transition-colors ${continuousSides ? "bg-amber-400" : "bg-slate-700"}`}>
                 <div className={`w-5 h-5 rounded-full bg-white transition-transform ${continuousSides ? "translate-x-5" : ""}`} />
               </button>
             </section>
@@ -7464,7 +8509,7 @@ export default function App() {
                 Current: {layout.label} · seed {layout.seed} · {layout.aptCount} apartments · {Math.round(layout.efficiency * 100)}% efficient
                 {layout.search?.cornerVariantsEnabled ? ` · ${layout.cornerVariant ? "corner variant" : "base variant"}` : ""}
                 {layout.evaluation ? ` · evaluation ${layout.evaluation.totalScore.toFixed(1)}/100` : layout.design ? ` · design ${layout.design.totalScore.toFixed(1)}/100` : ""}
-                {layout.polygonMode ? ` · exact outline · ${layout.polygonStrategy || "no valid strategy"}` : ""}
+                {layout.polygonMode ? ` · exact outline · ${layout.polygonStrategy || "no valid strategy"}${layout.multiWing ? ` · multi-wing ${(layout.polygonWingCounts || []).join(" / ")}` : " · single-wing fallback"}` : ""}
                 {layout.search ? ` · ${layout.search.generationCount ?? 1} generation${(layout.search.generationCount ?? 1) === 1 ? "" : "s"} · ${layout.search.evaluatedCount ?? layout.search.candidateCount} outer evaluated${layout.search.polygonMode ? ` / ${layout.search.internalEvaluationCount} internal` : ""} · ${layout.search.feasibleCount}/${layout.search.candidateCount} feasible in final population${layout.search.polygonMode ? ` · caps ${layout.search.polygonCandidateCap} × ${layout.search.polygonGenerationCap}` : ""}${layout.search.cornerVariantsEnabled ? ` · ${layout.search.cornerVariantsAdded} corner variants added` : ""}` : ""}
               </p>
             )}
@@ -7481,12 +8526,13 @@ export default function App() {
                 </button>
               ))}
             </div>
-            {floor.bars && floor.bars.length < layout.bars.length && (
+            {!layout.polygonMode && floor.bars && floor.bars.length < layout.bars.length && (
               <p className="text-xs text-slate-400">Split-level: {floor.bars.length} of {layout.bars.length} wings exist on this level. This level band is generated for the remaining wing{ floor.bars.length === 1 ? "" : "s"} only, so units above the lower roof get their own window judgment. Six upper-band variants are ranked against the walls on the immediately lower floor.</p>
             )}
             {layout.polygonMode && floor.outline && <div className="rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs">
               <div className="font-semibold">Exact imported ring · {floor.outline.points.length} vertices · {floor.outline.area.toFixed(3)} m²</div>
               <div className="mt-1 text-slate-400">Drawn allocation {floor.allocated.toFixed(3)} m² · explicit unallocated residual {floor.outlineResidualArea.toFixed(3)} m². Hatched source-polygon area is leftover; it is not a fabricated rectangular decomposition.</div>
+              <div className="mt-1 text-slate-300">Generation: {floor.bars.length} non-overlapping wing{floor.bars.length === 1 ? "" : "s"} · {floor.generationArea.toFixed(3)} m² rectangular infill · angles {floor.bars.map((bar) => `${round1(bar.angle)}°`).join(", ")}</div>
             </div>}
             <PlanSVG floor={floor} W={layout.W} D={layout.D} bars={floor.bars || layout.bars} exactModules={layout.layoutSystem === "supplier"} program={layout.program || DEFAULT_PROGRAM} />
             <div className="flex flex-wrap gap-x-3 gap-y-1">
@@ -7545,6 +8591,11 @@ export default function App() {
                   ["Source outline area", `${layout.outlineAreaTotal.toFixed(3)} m²`],
                   ["Exact unallocated residual", `${layout.unallocatedOutlineArea.toFixed(3)} m²`],
                   ["Polygon strategy", layout.polygonStrategy || "none"],
+                  ["Generation wings / level", (layout.polygonWingCounts || []).join(" / ") || "0"],
+                  ["Wing set preference", layout.multiWing ? (layout.feasible ? "feasible multi-wing selected" : "multi-wing selected · hard failures remain") : "single-wing fallback"],
+                  ["Extracted sides / non-orthogonal", `${layout.geometricSideCount ?? 0} / ${layout.nonOrthogonalSideCount ?? 0}`],
+                  ["Sides with contained candidates", `${layout.sidesWithContinuousCandidates ?? 0} / ${layout.geometricSideCount ?? 0}`],
+                  ["Side-aligned candidates", layout.continuousSideCandidateCount ?? 0],
                   ["Outer / internal evaluations", `${layout.search?.evaluatedCount ?? 0} / ${layout.search?.internalEvaluationCount ?? layout.polygonEvaluationCount ?? 0}`],
                   ["Minimum residual regions", `${layout.polygonResidualRegions ?? 0} · at least one per affected level`],
                   ["Small residual regions", layout.polygonSmallResidualRegions ?? 0],
@@ -7748,7 +8799,7 @@ export default function App() {
             {layout.candidateSummaries && layout.search && (
               <section>
                 <h2 className="text-sm font-semibold mb-1">Candidate ranking</h2>
-                <p className="text-[11px] text-slate-400 mb-2">Base seed {layout.search.baseSeed} · {layout.search.generationCount ?? 1} generation{(layout.search.generationCount ?? 1) === 1 ? "" : "s"} · {layout.search.evaluatedCount ?? layout.search.candidateCount} outer layouts evaluated{layout.search.polygonMode ? ` · ${layout.search.internalEvaluationCount} actual internal strategy/typology evaluations · requested ${layout.search.requestedCandidateCount} × ${layout.search.requestedGenerationCount}, capped to ${layout.search.populationSize} × ${layout.search.generationCount}` : ""} · {layout.search.feasibleCount} of {layout.search.candidateCount} feasible in the final population. Ranked by feasibility, fewer failures, same-type vertical stacking (combined 70% with 30% separating-wall alignment in Preferred Widths mode), evaluation score, lower leftover share, original design score, efficiency, then seed. {layout.search.cornerVariantsEnabled ? `${layout.search.cornerVariantsAdded} changed same-seed corner variants are ranked alongside the unchanged base pool; base and corner rows with the same seed are distinct.` : ""} Select a candidate to open its floorplans.</p>
+                <p className="text-[11px] text-slate-400 mb-2">Base seed {layout.search.baseSeed} · {layout.search.generationCount ?? 1} generation{(layout.search.generationCount ?? 1) === 1 ? "" : "s"} · {layout.search.evaluatedCount ?? layout.search.candidateCount} outer layouts evaluated{layout.search.polygonMode ? ` · ${layout.search.internalEvaluationCount} actual internal strategy/typology evaluations · requested ${layout.search.requestedCandidateCount} × ${layout.search.requestedGenerationCount}, capped to ${layout.search.populationSize} × ${layout.search.generationCount}` : ""} · {layout.search.feasibleCount} of {layout.search.candidateCount} feasible in the final population. Ranked by feasibility, fewer failures, feasible multi-wing infill before single-wing fallback in exact-outline mode, same-type vertical stacking (combined 70% with 30% separating-wall alignment in Preferred Widths mode), evaluation score, lower leftover share, original design score, efficiency, then seed. {layout.search.cornerVariantsEnabled ? `${layout.search.cornerVariantsAdded} changed same-seed corner variants are ranked alongside the unchanged base pool; base and corner rows with the same seed are distinct.` : ""} Select a candidate to open its floorplans.</p>
                 {!!layout.search.generationHistory?.length && (
                   <div className="mb-2 overflow-hidden rounded-lg border border-slate-800 bg-slate-900 text-[10px] text-slate-400">
                     {layout.search.generationHistory.map((item) => (
@@ -7777,7 +8828,7 @@ export default function App() {
                         <span className="font-bold text-amber-300">{candidate.evaluationScore === undefined ? candidate.totalScore.toFixed(1) : candidate.evaluationScore.toFixed(1)}</span>
                       </div>
                       <div className="text-slate-300 mt-0.5">{candidate.label}</div>
-                      {candidate.polygonMode && <div className="text-[10px] text-slate-500 mt-0.5">Exact outline · strategy {candidate.polygonStrategy || "none"} · {candidate.polygonEvaluationCount ?? 0} internal evaluations for this outer seed</div>}
+                      {candidate.polygonMode && <div className="text-[10px] text-slate-500 mt-0.5">Exact outline · strategy {candidate.polygonStrategy || "none"} · wings {(candidate.polygonWingCounts || []).join(" / ") || "0"} · {candidate.polygonEvaluationCount ?? 0} internal evaluations for this outer seed</div>}
                       {!!candidate.geneticOrigin && <div className="text-[10px] text-slate-500 mt-0.5">
                         {candidate.geneticOrigin === "initial" ? "Initial population" : `Crossover + mutation · parents ${candidate.parentSeeds.join(" + ")}`}{candidate.elite ? " · retained elite" : ""}
                       </div>}
@@ -7861,12 +8912,12 @@ export default function App() {
               Experimental social-layout mode: the former 30 m maximum-travel heuristic is removed. Travel is still measured and reported, and every door must retain the required connected escape route(s); Infinity/disconnected geometry still fails. A fire-door strategy is not modeled and this is not a code-compliance certification. The dead-end, two-route, stair-spacing, door-width, daylight and footprint audits remain authoritative.
               Lift required when the top floor is over 10 m (one per connected circulation system: touching corridor or gallery wings share a single lift), corridor ≥ 1.2 m, gallery ≥ 1.5 m, stair width ≥ 0.87 m.
               Corridor and gallery access uses circulation → entrance portal → shaft: stairs and lifts are recessed toward the facade, and the lift portal + shaft need only 3 m of frontage. Portals are up to 3 m deep and shallower where the apartment band is tight.
-              Feasibility is audited on the drawn rectangles, not only on the planning graph: apartment doors, circulation connections, portals, lobbies, stairs, dead ends and ground entrances must all connect. Every apartment needs a shared circulation edge of at least 1.2 m, or 1.5 m for galleries. Non-core stairs within one connected system must be at least 15 m apart. A drawn dead end needs a landing stair within 1.5 m, or must serve exactly one apartment and stay within 15 m. Portiek is excepted from this general dead-end heuristic. In rectangular wing mode, overlapping access geometry or an unallocated footprint gap fails the plan. Exact polygon mode instead requires every drawn rectangle to stay inside its own source ring, rejects positive-area drawn overlaps, and reconciles all unallocated source area as explicit residual. Every upper shared stair must match a distinct shaft on the immediately lower level, forming a one-to-one chain down to level 0; any vertical break is a hard failure, including after wing rotation.
+              Feasibility is audited on the drawn rectangles, not only on the planning graph: apartment doors, circulation connections, portals, lobbies, stairs, dead ends and ground entrances must all connect. Every apartment needs a shared circulation edge of at least 1.2 m, or 1.5 m for galleries. Non-core stairs within one connected system must be at least 15 m apart. A drawn dead end needs a landing stair within 1.5 m, or must serve exactly one apartment and stay within 15 m. Portiek is excepted from this general dead-end heuristic. In rectangular wing mode, overlapping access geometry or an unallocated footprint gap fails the plan. Exact polygon mode instead requires every drawn rectangle to stay inside its own source ring and rejects positive-area drawn overlaps except explicitly audited circulation-only junctions in joined Supplier corridor mode, whose union area is counted once; apartments, shafts, portals, lifts, lobbies, entrances and residual rectangles still reject every positive-area overlap, and all unallocated source area is reconciled as explicit residual. Every upper shared stair must match a distinct shaft on the immediately lower level, forming a one-to-one chain down to level 0; any vertical break is a hard failure, including after wing rotation.
               Joined corridor and gallery stair placement uses detected concave inner corners of axis-aligned rectangular wing unions and likely facade-entrance midpoints as soft gravity points. Nearby graph nodes become candidates, additional stairs can relocate toward them only while the required connected route coverage (two routes for corridor, one for gallery), dead-end landings and graph spacing remain satisfied, and corridor shaft sides use the same preference with seeded tie-breaking. These are preferences, not automatic replacements: a protected landing stair or a drawn geometry conflict can leave an inner corner unused. Oriented/angled access retains its local placement rules. Fixed split-level shafts keep their lower-band positions, and an upper wing subset may add audited stairs when newly exposed dead ends or two-route coverage require them; those additions must also join the continuous ground-floor shaft chain.
               Core towers place a centered service core inside a continuous four-segment corridor ring. The core contains two opposite stairs, each with its own portal, plus one lift with a lobby. Thin separation strips prevent direct shaft openings that would bypass the portal or lobby. Every perimeter apartment, including every corner unit, opens directly onto the outer ring with at least 1.2 m of shared edge. The two core stairs are exempt from the 15 m separation rule; this exception is shown explicitly in the checks.
               Level 0 receives one exterior entrance per shared circulation system in the strip between that circulation and the outer facade. Entrance widths and both facade cuts snap to the active planning grid or the drawn supplier-module boundaries. Only candidates affecting at most one original apartment are eligible, and the audit independently recounts that impact on the drawn upper plan. Side fragments return to the apartment stock when they retain minimum frontage and depth, a fully exterior window side, the required circulation door width and, in supplier mode, complete original modules; all other fragments remain leftover. Candidates are ranked by central distance plus half the straight-line distance to the nearest associated stair, with a soft penalty for unrecovered leftover, all layout heuristics rather than cited rules. The audit independently remeasures stair distance and rejects entrances over 15 m. Entrance connections must be at least 1.2 m wide, or 1.5 m for galleries. Entrances consume apartment or leftover space only, never corridor, gallery or core area. Upper floors keep their apartments and shaft positions. Rowhouses retain individual exterior exits instead of a shared entrance.
               Within one connected gallery system, stairs less than 15 m apart (straight-line between shaft centers) are merged where every door keeps a connected route to a stair; distance is reported without a maximum. The drawn audit rejects any remaining non-core pair below 15 m. A gallery dead end needs a landing stair within 1.5 m, unless it serves exactly one apartment and stays within 15 m.
-              Short-side apartments are always enabled; the continuous-side switch does not disable them. Every exposed short end retains a seeded 50% selection chance, so “always on” enables the feature rather than guaranteeing an apartment at every end. With Continuous geometric sides on, eligible axis-aligned, non-modular corridor layouts with a program and uniform floors extract exposed geometric edges, subtract covered edges, and merge compatible collinear segments across wing boundaries. Runs still split at depth, floor, corner or access changes, so the preset L/U corners need not produce cross-wing apartments. Seeded run order is retained. Selected ends propose straight, left-turning, right-turning or T-shaped access; turning and T branches receive drawn landing stairs and portals and must pass the same drawn escape, dead-end, stair-spacing, door, daylight and footprint audits. Adaptive T proposals are suppressed below an 18 m facade because two landing stairs would violate the 15 m spacing check; forced invalid prototypes still fail their audit and may trigger the fixed-corridor fallback. If a fixed-corridor prototype is infeasible, a feasible same-seed legacy layout is retained; Auto has no such fallback. Switching the option off restores legacy generation on the next Generate press. Other modes retain the wider-circulation direct-door chance and transverse branches. Direct doors and apartment frontages must meet the applicable 1.2 m or 1.5 m minimum shared-edge width. End doors join the same escape network: corridor doors retain two connected escape directions and gallery doors retain a connected stair route, with no maximum travel-distance cutoff. Drawn dead ends follow the landing-stair or exactly-one-apartment rule above. The 1.5 m gallery landing-stair target and 0.2 m core separation are design heuristics, not cited legal minimums. End zones shorten the central long-side bands, so they can replace several smaller units, increase leftover area and reduce the total count; feasibility and the outer candidate ranking remain authoritative. Split-level upper bands reuse the lower end zones and shaft positions.
+              Short-side apartments are always enabled; the continuous-side switch does not disable them. Every exposed short end retains a seeded 50% selection chance, so “always on” enables the feature rather than guaranteeing an apartment at every end. In rectangular wing mode, Continuous geometric sides applies to eligible axis-aligned, non-modular corridor layouts with a program and uniform floors and extracts exposed geometric edges, subtract covered edges, and merge compatible collinear segments across wing boundaries. Runs still split at depth, floor, corner or access changes, so the preset L/U corners need not produce cross-wing apartments. Seeded run order is retained. Selected ends propose straight, left-turning, right-turning or T-shaped access; turning and T branches receive drawn landing stairs and portals and must pass the same drawn escape, dead-end, stair-spacing, door, daylight and footprint audits. Adaptive T proposals are suppressed below an 18 m facade because two landing stairs would violate the 15 m spacing check; forced invalid prototypes still fail their audit and may trigger the fixed-corridor fallback. If a fixed-corridor prototype is infeasible, a feasible same-seed legacy layout is retained; Auto has no such fallback. Switching the option off restores legacy generation on the next Generate press. Other modes retain the wider-circulation direct-door chance and transverse branches. Direct doors and apartment frontages must meet the applicable 1.2 m or 1.5 m minimum shared-edge width. End doors join the same escape network: corridor doors retain two connected escape directions and gallery doors retain a connected stair route, with no maximum travel-distance cutoff. Drawn dead ends follow the landing-stair or exactly-one-apartment rule above. The 1.5 m gallery landing-stair target and 0.2 m core separation are design heuristics, not cited legal minimums. End zones shorten the central long-side bands, so they can replace several smaller units, increase leftover area and reduce the total count; feasibility and the outer candidate ranking remain authoritative. Split-level upper bands reuse the lower end zones and shaft positions.
               Portiek (portico access): one stair per disconnected wing, no lift, within either Bbl single-stair variant. Variant A (≤ 6 dwellings and top floor ≤ 6 m) or variant B (≤ 800 m² GO, dwelling ≤ 150 m², top floor ≤ 12.5 m) can pass; the other variant is shown as advisory information. Portiek is excepted from the general drawn dead-end heuristic under its single-escape-route regime (Bbl art. 4.69(4)). The single-route connection check, portiek eligibility, apartment connections, entrances and geometry checks remain enforced; single-route distance is reported without a maximum in this experimental mode.
               "Leftover space" is unused area from exact supplier fitting, access interruptions, corridor branches, units without a fully exterior window side, and slivers that cannot be recovered safely
               (a side that is only partially covered by another wing does not count). In exact polygon mode it also includes every unallocated part of the imported source ring, measured as exact residual area rather than forced into rectangular fragments.
@@ -7874,10 +8925,10 @@ export default function App() {
               longest sides is fully exterior (shown as a neutral • check). Auto uses the same feasibility-first design ranking as the other typologies.
               Layout systems: Free-form allows flexible dimensions with optional grid snapping. NL 600 mm uses a 600 mm default increment and treats the entered widths as soft preferences, so other multiples remain possible. Supplier/custom defaults to 3 m module widths and 6 m depths; entered widths are exact structural modules and entered depths are exact module depths. A seeded dynamic program finds a maximum-coverage combination of whole modules instead of filling greedily. Consecutive modules are joined with weighted fit against the program's ideal areas and target shares. Modules narrower than 3 m can be joined; an unfinished trailing group joins the previous apartment where possible, otherwise it remains leftover space rather than becoming an undersized apartment. Where adjacent leftover space is free of apartments, shafts, circulation and connectors, an entrance portal can grow by up to 1.5 m per side and 6 m total frontage. This recovery is best-effort, so some slivers must remain. One allowed depth is selected per wing and unused facade length becomes leftover space. Both apartment bands along a corridor or portiek wing use the same module-cut sequence. Every pair of individual modules facing each other across the corridor must also have identical start and end positions; staggered or partially overlapping module walls fail a hard check. Stairs, lifts and other interruptions leave leftover partial modules rather than shifting the grid. Dashed apartment outlines and internal dashed cuts show the modules, and labels plus the Data table report module counts. Ground entrances use the same drawn module cuts, and corridor connectors inherit the clear width of the corridor they continue instead of forcing the legacy 1.4 m width.
               Split-level volumes: each wing keeps its own floor count; every level band is generated separately against the wings present there, so upper levels are not trimmed copies and units above a lower roof are judged with their new exterior sides. The U-shape split-level preset assigns 2 floors to the left wing, 3 to the connecting wing and 4 to the right wing. Choosing it while Auto is active switches Typology to Corridor so the legacy three-floor rowhouse cap cannot hide the fourth level; an explicitly selected typology is not overridden. Each upper band tries six deterministic variants, beginning with a same-seed continuity proposal, ranked by feasibility, fewer failed checks, same-type vertical stacking (combined 70% with 30% separating-wall alignment in Preferred Widths mode), wall alignment with the immediately lower floor, design score, then attempt order. This comparison also applies when the floors have different wings, not only when their plans match exactly. Upper walls above a lower roof are excluded when no lower apartment supports them. Existing stairs, entrance portals, lifts and lobbies keep their lower-band position when their wing remains, with access remapped through full-wing indices so changed subsets cannot reassign a shaft or nested gallery end zone to another wing. If the drawn corridor chain is discontinuous, a deterministic repair rebuilds the bands around the union of their required stairs, freezes that shared shaft set and tries deterministic lift assignments. Every upper-band candidate must also match the immediately lower floor. Any remaining vertical break makes the whole layout infeasible rather than leaving an upper-only stair labeled feasible. Supplier depth selections and corridor module grids, including opposite-side alignment, are reused, and the lift is placed in a wing that reaches the top. Totals sum all levels.
-              Program, structure, repetition and leftover space are soft design objectives, not additional legal checks. The editable program supplies ideal areas and target shares, plus an optional target apartment count. Program-aware widths derive from ideal area divided by apartment depth, using the selected grid increment in flexible modes. When every rowhouse category collapses onto one minimum frontage, lower-weight neighbouring grid widths let the seed propose different house counts and sizes; count rounding cannot take a free-form house below 4.8 m. Different base seeds can still converge on the same best-scoring layout, so compare the ranked alternatives rather than expecting every run to have a different winner. Supplier mode first builds an exact module sequence, then joins consecutive whole modules with weighted fit against ideal areas and target shares. Each run starts with a deterministic population from the base seed, with 32 candidates per generation by default and an adjustable limit of 1 to 128. The UI defaults to four generations, allows 1 to 16, and caps population × generations at 512 planned evaluations. It ranks feasible layouts first, followed by fewer failed checks, higher same-type vertical stacking (combined as 70% stacking plus 30% separating-wall alignment in Preferred Widths mode), higher evaluation score, lower leftover share, higher original design score, higher efficiency and lower seed. Later generations retain the top 20% as elites, with at least one elite, then use fitness-biased tournament selection, uniform seed crossover and one to three bit mutations. The final population is ranked and the best elite is retained. This is evolutionary search over generator seeds, not recombination of floorplan genes. Auto and upper-band generation use the same stacking and Preferred Widths wall-alignment priorities, while the original design score remains visible for comparability. Wall alignment uses a 0.20 m tolerance and measures both collinear runs within a plan and continuity between levels. Same-type stacking compares the drawn apartment category over supported overlap between immediate floors, weights partial outline changes by area, and excludes entrance-affected units and unsupported new area rather than treating them as mismatches. Repetition clusters apartment frontages within 0.25 m and rewards a limited number of precise, repeated sizes. The original design score weights are 50% program, 25% alignment and 25% repetition. The separate evaluation score uses 25% program, 20% spatial efficiency, 20% leftover space, 15% structure/repetition, 10% core cost and 10% liveability, with raw apartment, circulation, leftover, stair, elevator, entrance, travel and daylight measures shown in Data. Failed escape/access checks subtract 20 points each, capped at 80 points total; travel distance itself has no score or penalty, while disconnected routes still fail the hard audits. A separate stair social-load penalty subtracts up to 20 points based on apartments above the soft 25-per-stair threshold. The final score is the weighted score minus these penalties, floored at zero, while feasibility and failed hard checks still rank first. Leftover scoring penalizes both its share of gross area and small fragmented rectangles. Entrance community scoring softly penalizes more than 50 apartments per entrance; stair scoring reports each stair's building-wide assigned apartment count and softly penalizes counts above 25. Larger populations can find better candidates, but these heuristics do not guarantee the target program, minimum leftover, lowest cost or an optimal structural grid. Multi-objective optimization remains deferred; generations optimize the same ranked heuristic and do not guarantee a global optimum.
+              Program, structure, repetition and leftover space are soft design objectives, not additional legal checks. The editable program supplies ideal areas and target shares, plus an optional target apartment count. Program-aware widths derive from ideal area divided by apartment depth, using the selected grid increment in flexible modes. When every rowhouse category collapses onto one minimum frontage, lower-weight neighbouring grid widths let the seed propose different house counts and sizes; count rounding cannot take a free-form house below 4.8 m. Different base seeds can still converge on the same best-scoring layout, so compare the ranked alternatives rather than expecting every run to have a different winner. Supplier mode first builds an exact module sequence, then joins consecutive whole modules with weighted fit against ideal areas and target shares. Each run starts with a deterministic population from the base seed, with 32 candidates per generation by default and an adjustable limit of 1 to 128. The UI defaults to four generations, allows 1 to 16, and caps population × generations at 512 planned evaluations. It ranks feasible layouts first, followed by fewer failed checks and, in exact-outline mode, feasible multi-wing infill ahead of single-wing fallbacks, then higher same-type vertical stacking (combined as 70% stacking plus 30% separating-wall alignment in Preferred Widths mode), higher evaluation score, lower leftover share, higher original design score, higher efficiency and lower seed. Later generations retain the top 20% as elites, with at least one elite, then use fitness-biased tournament selection, uniform seed crossover and one to three bit mutations. The final population is ranked and the best elite is retained. This is evolutionary search over generator seeds, not recombination of floorplan genes. Auto and upper-band generation use the same stacking and Preferred Widths wall-alignment priorities, while the original design score remains visible for comparability. Wall alignment uses a 0.20 m tolerance and measures both collinear runs within a plan and continuity between levels. Same-type stacking compares the drawn apartment category over supported overlap between immediate floors, weights partial outline changes by area, and excludes entrance-affected units and unsupported new area rather than treating them as mismatches. Repetition clusters apartment frontages within 0.25 m and rewards a limited number of precise, repeated sizes. The original design score weights are 50% program, 25% alignment and 25% repetition. The separate evaluation score uses 25% program, 20% spatial efficiency, 20% leftover space, 15% structure/repetition, 10% core cost and 10% liveability, with raw apartment, circulation, leftover, stair, elevator, entrance, travel and daylight measures shown in Data. Failed escape/access checks subtract 20 points each, capped at 80 points total; travel distance itself has no score or penalty, while disconnected routes still fail the hard audits. A separate stair social-load penalty subtracts up to 20 points based on apartments above the soft 25-per-stair threshold. The final score is the weighted score minus these penalties, floored at zero, while feasibility and failed hard checks still rank first. Leftover scoring penalizes both its share of gross area and small fragmented rectangles. Entrance community scoring softly penalizes more than 50 apartments per entrance; stair scoring reports each stair's building-wide assigned apartment count and softly penalizes counts above 25. Larger populations can find better candidates, but these heuristics do not guarantee the target program, minimum leftover, lowest cost or an optimal structural grid. Multi-objective optimization remains deferred; generations optimize the same ranked heuristic and do not guarantee a global optimum.
               Snap to grid is on by default in flexible modes, with a 600 mm default increment. It uses a constrained sequence search on the selected grid, moving only internal apartment party-wall cuts while preserving total coverage, apartment count and minimum widths. Oriented wings snap in their local coordinates and the grid rotates rigidly with the wing. Outer edges and stair and lift shafts are not snap targets. Dense plans can therefore remain partly off grid rather than creating narrow units. Supplier mode instead builds exact module sequences and does not apply flexible grid snapping to shafts or outer edges. Corridor and portiek bands on opposite sides of the same wing share that module sequence and are audited pairwise so their facing module walls have identical positions. Ground-entrance widths and facade cuts use that same active grid or supplier-module sequence, and valid recovered fragments are audited as apartments. Connector corridors use the clear width of the continuing wing. Grid adherence, allowed-module adherence, exact depth adherence and preferred-width closeness are reported separately.
-              Arbitrary-angle wings: every wing has editable origin X/Z and rotation controls. A nonzero angle, a negative origin, or an edited wing origin uses the oriented generator, including positive edited origins. Connected axis-aligned presets retain the joined generator. Each wing is first generated and audited in its own local rectangle, then rigidly rotated and translated, preserving apartment areas, supplier modules, access geometry and escape distances. The combined audit rejects positive-area wing overlaps, reconciles drawn area on every level, rechecks daylight against all rotated wings, applies cross-wing stair-spacing and portiek-disconnection rules to shared access geometry, and verifies one-to-one stair continuity through consecutive levels to ground. Wing origins can be edited to place disjoint or point-connected shapes. The L-60 preset now loads the supplied three-level exact JSON outlines instead of rectangular angled wings; arbitrary-angle rectangular wings remain available through custom wing editing and OBJ import. Angled connectors, mitered joints and polygon unions are not generated automatically; positive-area overlaps fail with a measured reason, while disjoint and point-connected wings remain independent unless their drawn access geometry connects. OBJ import remains a rasterized rectangular starting point and can then be edited with these wing controls. Structural alignment scores for oriented layouts aggregate the local wing scores rather than treating rotated world coordinates as axis-aligned walls.
-              Exact per-level polygon outlines: Import exact outline JSON accepts <code>{'{ "floorHeight": 3, "levels": [{ "outline": [[x, z], ...] }, ...] }'}</code> with coordinates in metres. The floor height must equal the generator's audited 3 m, with at most 12 levels and 64 vertices per imported ring. Every level keeps its own exact vertices and area; rings are never replaced by bounding boxes, rasterization or rectangular approximations. Generation is deliberately conservative and supports at most 24 vertices per ring. It infills only fully contained rectangles that pass containment, pairwise overlap, area, facade-daylight, access, supplier-module and continuous-stair audits. Containment uses a scale-aware 0.000001 m tolerance for floating-point round-off, while meaningful outside excursions fail. Daylight requires continuous collinear coverage by a source facade edge, not merely a contained interior rectangle. All remaining exact polygon area stays visible as hatched, explicitly measured leftover. Non-rectangular infill is rejected rather than guessed, and a level with no contained 3 m by 3 m generation rectangle stops with an explicit error. Portiek eligibility uses whole-building exact outline area while each level is generated locally to avoid double-counting dwellings or GO. Polygon search is capped at 12 outer candidates and 2 generations; Data reports requested and applied caps plus actual outer and internal strategy/typology evaluation counts. Rectangular wing editing, continuous-side proposals and corner relocation are disabled in this mode. Imports and all other edits remain pending until Generate is pressed. Exact residual area contributes to soft leftover scoring; residual region count is only a minimum of one per affected level, not a fabricated polygon decomposition. These are conservative geometric studies, not a certification that the imported shape or resulting plan is feasible or compliant.
+              Arbitrary-angle wings: every wing has editable origin X/Z and rotation controls. A nonzero angle, a negative origin, or an edited wing origin uses the oriented generator, including positive edited origins. Connected axis-aligned presets retain the joined generator. Each wing is first generated and audited in its own local rectangle, then rigidly rotated and translated, preserving apartment areas, supplier modules, access geometry and escape distances. The combined audit rejects positive-area wing overlaps, reconciles drawn area on every level, rechecks daylight against all rotated wings, applies cross-wing stair-spacing and portiek-disconnection rules to shared access geometry, and verifies one-to-one stair continuity through consecutive levels to ground. Wing origins can be edited to place disjoint or point-connected shapes. The L-60 preset now loads the supplied three-level exact JSON outlines instead of rectangular angled wings; arbitrary-angle rectangular wings remain available through custom wing editing, while OBJ import creates exact per-level outlines. Except for the explicitly audited Supplier corridor junctions described below, angled connectors, mitered joints and polygon unions are not generated automatically; other positive-area overlaps fail with a measured reason, while disjoint and point-connected wings remain independent unless their drawn access geometry connects. OBJ import uses Y-up closed-mesh horizontal slices at each 3 m floor mid-height. It requires one connected, closed boundary ring per level and a height matching an integer number of 3 m levels within 0.25 m; open, non-manifold, ambiguous, disconnected or multi-ring cross-sections are rejected explicitly rather than approximated. Structural alignment scores for oriented layouts aggregate the local wing scores rather than treating rotated world coordinates as axis-aligned walls.
+              Exact per-level polygon outlines: Import exact outline JSON accepts <code>{'{ "floorHeight": 3, "levels": [{ "outline": [[x, z], ...] }, ...] }'}</code> with coordinates in metres. The floor height must equal the generator's audited 3 m, with at most 12 levels and 64 vertices per imported ring. Every level keeps its own exact vertices and area; rings are never replaced by bounding boxes, rasterization or rectangular approximations. Generation is deliberately conservative and supports at most 24 vertices per ring. It infills only fully contained rectangles that pass containment, pairwise overlap, area, facade-daylight, access, supplier-module and continuous-stair audits. Containment uses a scale-aware 0.000001 m tolerance for floating-point round-off, while meaningful outside excursions fail. Daylight requires continuous collinear coverage by a source facade edge, not merely a contained interior rectangle. Explicit Supplier corridor mode uses a separate 0.0001 m post-transform facade tolerance for observed sub-0.00005 m import rounding; a 0.001 m facade gap still fails. Rowhouses, Auto and other modes retain the stricter 0.000001 m facade tolerance. All remaining exact polygon area stays visible as hatched, explicitly measured leftover. Non-rectangular infill is rejected rather than guessed, and a level with no contained 3 m by 3 m generation rectangle stops with an explicit error. Portiek eligibility uses whole-building exact outline area while each level is generated locally to avoid double-counting dwellings or GO. Polygon search is capped at 12 outer candidates and 2 generations; Data reports requested and applied caps plus actual outer and internal strategy/typology evaluation counts. Rectangular wing editing and corner relocation are disabled in this mode. Continuous geometric sides is available: every source edge is extracted at its actual angle with interior-left orientation, consecutive collinear edges merge across ring closure, and contained side-aligned rectangle candidates prefer the full side before half-side and 3 m fallbacks. The reserved continuous strategy favors usable frontage rather than area alone, and local generation keeps the extracted facade axis even for deep rectangles. Multi-wing search builds deterministic sets of up to four fully contained rectangles per level, including exactly two-wing alternatives and different source angles. Every pair is tested for positive-area overlap; touching is allowed. Source-facade-compatible sets keep rowhouse dwellings on imported exterior edges, and combined levels rerun containment, rectangle-overlap, area, daylight, access, cross-wing stair-spacing and continuous-stair audits. Explicit supplier corridor mode also filters wing packings by the selected apartment depths plus clear corridor width, shares lower-level footprints and seeds for stair continuity, and leaves a different top ring on its single-wing fallback. In these shared lower-level strategies, a local apartment whose transformed edge is not on the source ring becomes labeled residual area; the hard daylight audit reruns and every lower wing must retain a source-daylit apartment. For exactly two lower Supplier corridor wings, deterministic connector trials join the wings and may remove redundant inner stair, portal and lobby sets plus overlapped residual, never apartments, lifts or entrances. Connector order prefers the fewest stairs, then the least remaining windowless residual across both lower floors, then the shortest length; every trial must still pass the full audits. Every joined floor discards stale pre-join local checks and reruns oriented access, second-escape, dead-end, door-width, circulation-width, connector-width continuity, stair-spacing, ground-entrance, containment, daylight, continuous-shaft, apartment-depth, exact Supplier dimension, opposite-module and grid-cut audits; full apartment geometry signatures must remain unchanged, and the connector must match both wing corridor clear widths within 0.051 m. Only flagged corridor, gallery and core junction overlaps are allowed, with union-area accounting that prevents double counting; if no connector passes, the candidate remains explicitly infeasible. The different top ring is not forced onto the lower footprints. Feasible multi-wing layouts rank ahead of single-wing fallbacks, with stacking and evaluation ranking within that group. This is not simultaneous infill of every side; unsupported area remains exact residual. Imports and all other edits remain pending until Generate is pressed. Exact residual area contributes to soft leftover scoring; residual region count is only a minimum of one per affected level, not a fabricated polygon decomposition. These are conservative geometric studies, not a certification that the imported shape or resulting plan is feasible or compliant.
               Both experimental switches, Continuous geometric sides and Corner stair relocation, are on by default; eligibility and the drawn audits still decide whether a variant can be used. The default one-bedroom ideal area is 35 m². Apartment types have distinct hues with deterministic subtle shade differences per unit, while stairs, lifts, portals, lobbies, entrances, corridors, galleries and cores share one light-gray communication color. The elevator setting is on by default and applies when Generate is pressed. It controls optional lifts in low-rise corridor and gallery layouts; lifts remain mandatory when the top floor is over 10 m and in central core layouts. Switching optional lifts off therefore cannot remove a mandatory lift; an explanation banner identifies any that remain. Rowhouses keep individual exits and portiek keeps its single-stair, no-lift access regime. Every infeasible result lists its failed hard checks and measured details at the top of the result area; soft scores never override them.
               Low-detail volume study only. This is not a certified Bbl or NEN assessment.
             </p>
